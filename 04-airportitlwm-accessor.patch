@@ -1,0 +1,11 @@
+diff --git a/ForbiddenItlwm/AirportItlwmV2.hpp b/ForbiddenItlwm/AirportItlwmV2.hpp
+index 271a2c7..821d289 100644
+--- a/ForbiddenItlwm/AirportItlwmV2.hpp
++++ b/ForbiddenItlwm/AirportItlwmV2.hpp
+@@ -90,3 +90,3 @@ public:
+-    // Used by the opt-in probe to post synthetic notifications.
+-    // Returns null when awdl0 is not present.
+-    IO80211VirtualInterface *probeAWDLInterface() const { return fAWDLInterface; }
++    // Used by the opt-in experimental Auto Unlock ranging path to post
++    // synthetic notifications. Returns null when awdl0 is not present.
++    IO80211VirtualInterface *awdlRangingInterface() const { return fAWDLInterface; }

@@ -1,0 +1,30 @@
+diff --git a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+index a1de74b..29563f4 100644
+--- a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -25 +25 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version);
+-#include "RangingProbe.hpp"
++#include "AutoUnlockRanging.hpp"
+@@ -226,6 +226,2 @@ public:
+-    virtual IOReturn getRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE {
+-        RangingProbe::note(RangingProbe::kGetEnable); return kIOReturnUnsupported;
+-    }
+-    virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE {
+-        RangingProbe::note(RangingProbe::kGetStart); return kIOReturnUnsupported;
+-    }
++    virtual IOReturn getRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+@@ -248,3 +244 @@ public:
+-    virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t *) AIRPORT_SKYWALK_OVERRIDE {
+-        RangingProbe::note(RangingProbe::kGetCaps); return kIOReturnUnsupported;
+-    }
++    virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+@@ -378 +372 @@ public:
+-        return RangingProbe::handleEnable(instance, data);
++        return AutoUnlockRanging::handleEnable(instance, data);
+@@ -381 +375 @@ public:
+-        return RangingProbe::handleStart(instance, data);
++        return AutoUnlockRanging::handleStart(instance, data);
+@@ -384 +378 @@ public:
+-        return RangingProbe::handleAuthenticate(instance, data);
++        return AutoUnlockRanging::handleAuthenticate(instance, data);

@@ -1,0 +1,21 @@
+diff --git a/tools/build.py b/tools/build.py
+index 92caa33..9697f26 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -35 +34,0 @@ def main():
+-    a.add_argument('--probe',action='store_true',help='test build: enable the Auto Unlock ranging probe in the IOKit personality')
+@@ -37,5 +36,2 @@ def main():
+-    marker=T['marker']+'-probe' if a.probe else T['marker']
+-    # A probe build must never overwrite the normal one: when the default output
+-    # directory is used, it goes to <out>/probe. Compare resolved paths, because
+-    # --out build is relative while the default is absolute.
+-    out=(a.out/'probe') if (a.probe and a.out.resolve()==(R/'build').resolve()) else a.out
++    marker=T['marker']
++    out=a.out
+@@ -92,6 +87,0 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
+-    if a.probe:
+-        # The driver reads these from its IOKit personality in init(), so a
+-        # tester can run the probe without changing boot-args and rebooting.
+-        personality=p['IOKitPersonalities']['NetworkController']
+-        personality['ITLRangingProbeEnabled']=1
+-        personality['ITLRangingCapsMask']=132   # same as the non-WCL path
