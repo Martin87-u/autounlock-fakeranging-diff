@@ -1,0 +1,6 @@
+diff --git a/ForbiddenItlwm/AirportItlwmV2.hpp b/ForbiddenItlwm/AirportItlwmV2.hpp
+index 0be3769..6845498 100644
+--- a/ForbiddenItlwm/AirportItlwmV2.hpp
++++ b/ForbiddenItlwm/AirportItlwmV2.hpp
+@@ -90,0 +91 @@ public:
++    IO80211VirtualInterface *awdlRangingInterface() const { return fAWDLInterface; }

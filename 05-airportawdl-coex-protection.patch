@@ -1,0 +1,7 @@
+diff --git a/ForbiddenItlwm/AirportAWDLInterface.hpp b/ForbiddenItlwm/AirportAWDLInterface.hpp
+index d71053b..5783306 100644
+--- a/ForbiddenItlwm/AirportAWDLInterface.hpp
++++ b/ForbiddenItlwm/AirportAWDLInterface.hpp
+@@ -139 +139 @@ public:
+-    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE { return unsupported("setP2P_COEX_PROTECTION"); }
++    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE;

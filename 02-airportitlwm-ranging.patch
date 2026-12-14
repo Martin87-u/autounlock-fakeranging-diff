@@ -1,0 +1,507 @@
+diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
+index f61b5bc..69002fa 100644
+--- a/ForbiddenItlwm/AirportItlwmV2.cpp
++++ b/ForbiddenItlwm/AirportItlwmV2.cpp
+@@ -15,0 +16 @@
++#include "AutoUnlockRanging.hpp"
+@@ -331,0 +333,481 @@ IOCommandGate *_fCommandGate;
++namespace AutoUnlockRanging {
++static IOLock *sLock = nullptr;
++static IOService *sOwner = nullptr;
++static bool sRequested = false;
++static bool sRangingActive = false;
++static uint32_t sEnableValue = 0;
++static uint32_t sAuthRole = 0;
++static uint16_t sAuthKeyLen = 0;
++static uint8_t sPeerMac[6] = {};
++static bool sPeerSeen = false;
++static char sLast[96] = "none";
++static bool sAwWindowPosted = false;
++// Synthetic event 84 (auth done) and event 85 (measurement result) are posted
++// from a short timer after AUTH returns, not synchronously inside the handler:
++// posting them inline makes the kernel's ranging-start path re-enter while the
++// original start is still active, which produces a duplicate driver START and
++// aborts the request.
++static IOTimerEventSource *sEmitTimer = nullptr;
++static uint8_t sPendingPeer[6] = {};
++static uint8_t sPendingEmit = 0;   // 0 none, 1 emit event 84, 2 emit event 85
++
++static uint32_t readU32(const void *base, size_t offset)
++{
++    uint32_t value = 0;
++    if (base)
++        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
++    return value;
++}
++
++static uint16_t readU16(const void *base, size_t offset)
++{
++    uint16_t value = 0;
++    if (base)
++        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
++    return value;
++}
++
++// The last two address bytes, the project-wide convention for publishing a
++// peer address (the registry is readable by any local user). "..:xx:yy" is
++// eight characters, so the buffer must hold nine bytes including the NUL.
++static void peerSuffix(const uint8_t *mac, char *out)
++{
++    snprintf(out, 10, "..:%02x:%02x", mac[4], mac[5]);
++}
++
++static void publish()
++{
++    if (ml_at_interrupt_context())
++        return;
++    IOLock *lock = sLock;
++    if (!lock)
++        return;
++    char peer[10] = "--";
++    char snapshot[160];
++    char last[sizeof(sLast)];
++    IOService *owner = nullptr;
++    IOLockLock(lock);
++    if (!sRequested || !sOwner) {
++        IOLockUnlock(lock);
++        return;
++    }
++    if (sPeerSeen)
++        peerSuffix(sPeerMac, peer);
++    snprintf(snapshot, sizeof(snapshot), "active=%d enableValue=%u authRole=%u authKeyLen=%u peer %s",
++             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen), peer);
++    memcpy(last, sLast, sizeof(last));
++    last[sizeof(last) - 1] = 0;
++    owner = sOwner;
++    owner->retain();
++    IOLockUnlock(lock);
++    owner->setProperty("ItlwmRanging", snapshot);
++    owner->setProperty("ItlwmRangingLast", last);
++    owner->release();
++}
++
++// The synthetic path relies on verified platform layouts; harmless and
++// inactive elsewhere.
++bool enabled()
++{
++#if __IO80211_TARGET == __MAC_26_0
++    return __atomic_load_n(&sRequested, __ATOMIC_ACQUIRE) && itlAWDLBuildVerified();
++#else
++    return false;
++#endif
++}
++
++void init(IOService *owner)
++{
++#if __IO80211_TARGET != __MAC_26_0
++    (void)owner;
++    return;
++#else
++    if (sLock || sOwner || !owner)
++        return;
++    int value = 0;
++    if (!PE_parse_boot_argn("-itlawdlfakeranging", &value, sizeof(value)))
++        return;
++    IOLock *lock = IOLockAlloc();
++    if (!lock)
++        return;
++    sLock = lock;
++    sOwner = owner;
++    __atomic_store_n(&sRequested, true, __ATOMIC_RELEASE);
++    publish();
++#endif
++}
++
++void stop()
++{
++    IOLock *lock = sLock;
++    IOTimerEventSource *timer = nullptr;
++    if (lock) {
++        IOLockLock(lock);
++        __atomic_store_n(&sRequested, false, __ATOMIC_RELEASE);
++        sPendingEmit = 0;
++        memset(sPendingPeer, 0, sizeof(sPendingPeer));
++        timer = sEmitTimer;
++        sEmitTimer = nullptr;
++        sRangingActive = false;
++        sEnableValue = 0;
++        sAuthRole = 0;
++        sAuthKeyLen = 0;
++        sPeerSeen = false;
++        memset(sPeerMac, 0, sizeof(sPeerMac));
++        sAwWindowPosted = false;
++        snprintf(sLast, sizeof(sLast), "none");
++        sOwner = nullptr;
++        IOLockUnlock(lock);
++    }
++    if (timer) {
++        timer->cancelTimeout();
++        if (_fWorkloop)
++            _fWorkloop->removeEventSource(timer);
++        OSSafeReleaseNULL(timer);
++    }
++}
++
++void cleanup()
++{
++    stop();
++    if (sLock) {
++        IOLockFree(sLock);
++        sLock = nullptr;
++    }
++}
++
++// Post on awdl0, not the station interface. Synchronous delivery.
++static bool postRangingMessage(IOService *controller, unsigned message, void *payload, unsigned long length)
++{
++    auto *owner = OSDynamicCast(AirportItlwm, controller);
++    if (!owner)
++        return false;
++    IO80211VirtualInterface *awdl = owner->awdlRangingInterface();
++    if (!awdl)
++        return false;
++    awdl->retain();
++#ifdef AIRPORT_WCL
++    auto *target = static_cast<IO80211SkywalkInterface *>(awdl);
++    owner->postMessage(target, message, payload, length, true);
++#else
++    awdl->postMessage(message, payload, length, true);
++#endif
++    awdl->release();
++    return true;
++}
++
++// Build the synthetic measurement record (0x1c0 bytes): peer identifier at
++// +0x1a..0x1f, zeroed sample array at +0x28, flags word 0x0050 at +0x1a8,
++// distance 0 at +0x1ac, valid count 1 at +0x1b2, sample count 1 at +0x1b3.
++static size_t buildMeasurement(uint8_t *out, size_t capacity, const uint8_t *peer)
++{
++    if (capacity < 0x1c0)
++        return 0;
++    bzero(out, 0x1c0);
++    memcpy(out + 0x1a, peer, 6);
++    uint16_t flags = 0x0050;
++    memcpy(out + 0x1a8, &flags, sizeof(flags));
++    out[0x1b2] = 1;
++    out[0x1b3] = 1;
++    return 0x1c0;
++}
++
++// Post one synthetic measurement notification (event 85).
++static void emitMeasurement(IOService *controller, const uint8_t *peer)
++{
++    uint8_t payload[0x1c0];
++    size_t length = buildMeasurement(payload, sizeof(payload), peer);
++    postRangingMessage(controller, 85, payload, length);
++}
++
++static void emitTimerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++    (void)owner;
++    (void)sender;
++    IOLock *lock = sLock;
++    if (!lock)
++        return;
++    uint8_t state = 0;
++    uint8_t peer[6] = {};
++    IOService *target = nullptr;
++    IOTimerEventSource *timer = nullptr;
++    IOLockLock(lock);
++    if (sRequested && sOwner && sPendingEmit) {
++        state = sPendingEmit;
++        memcpy(peer, sPendingPeer, 6);
++        if (state == 1) {
++            sPendingEmit = 2;
++            if (sEmitTimer) {
++                timer = sEmitTimer;
++                timer->retain();
++            }
++        } else {
++            sPendingEmit = 0;
++        }
++        target = sOwner;
++        target->retain();
++    }
++    IOLockUnlock(lock);
++    if (!target)
++        return;
++    if (state == 1) {
++        // Synthetic authentication-done notification in the native shape:
++        // type 1, status and reason zero, the peer from this request, and a
++        // zero tail (the native builder zeroes it too).
++        uint8_t payload[20] = {};
++        uint32_t type = 1;
++        memcpy(payload, &type, sizeof(type));
++        memcpy(payload + 0x0c, peer, sizeof(peer));
++        postRangingMessage(target, 84, payload, sizeof(payload));
++        if (timer) {
++            bool rearm = false;
++            IOLockLock(lock);
++            rearm = sRequested && sOwner && sPendingEmit == 2;
++            IOLockUnlock(lock);
++            if (rearm)
++                timer->setTimeoutMS(20);
++            timer->release();
++        }
++    } else {
++        emitMeasurement(target, peer);
++    }
++    target->release();
++}
++
++static bool ensureEmitTimer()
++{
++    IOLock *lock = sLock;
++    if (!lock)
++        return false;
++    IOService *owner = nullptr;
++    IOLockLock(lock);
++    if (sEmitTimer) {
++        IOLockUnlock(lock);
++        return true;
++    }
++    if (!sRequested || !sOwner) {
++        IOLockUnlock(lock);
++        return false;
++    }
++    owner = sOwner;
++    owner->retain();
++    IOLockUnlock(lock);
++    if (!_fWorkloop) {
++        owner->release();
++        return false;
++    }
++    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(owner, emitTimerFired);
++    bool installed = false;
++    if (timer && _fWorkloop->addEventSource(timer) == kIOReturnSuccess) {
++        if (OSCompareAndSwapPtr(nullptr, timer, reinterpret_cast<void * volatile *>(&sEmitTimer)))
++            installed = true;
++        else
++            _fWorkloop->removeEventSource(timer);
++    }
++    if (timer && !installed)
++        timer->release();
++    if (installed) {
++        IOTimerEventSource *toRemove = nullptr;
++        IOLockLock(lock);
++        if (!sRequested || !sOwner) {
++            toRemove = sEmitTimer;
++            sEmitTimer = nullptr;
++            installed = false;
++        }
++        IOLockUnlock(lock);
++        if (toRemove) {
++            toRemove->cancelTimeout();
++            _fWorkloop->removeEventSource(toRemove);
++            toRemove->release();
++        }
++    }
++    owner->release();
++    return installed;
++}
++
++static void scheduleAuthNotifications(const uint8_t *peer)
++{
++    IOLock *lock = sLock;
++    if (!lock)
++        return;
++    IOLockLock(lock);
++    if (!sRequested || !sOwner) {
++        IOLockUnlock(lock);
++        return;
++    }
++    memcpy(sPendingPeer, peer, sizeof(sPendingPeer));
++    sPendingEmit = 1;
++    IOLockUnlock(lock);
++    if (!ensureEmitTimer()) {
++        IOLockLock(lock);
++        if (sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0)
++            sPendingEmit = 0;
++        IOLockUnlock(lock);
++        return;
++    }
++    IOTimerEventSource *timer = nullptr;
++    bool arm = false;
++    IOLockLock(lock);
++    if (sRequested && sOwner && sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0) {
++        timer = sEmitTimer;
++        if (timer)
++            timer->retain();
++        arm = true;
++    }
++    IOLockUnlock(lock);
++    if (timer) {
++        if (arm) {
++            timer->cancelTimeout();
++            timer->setTimeoutMS(30);
++        }
++        timer->release();
++    }
++}
++
++// Post a minimal 36-byte availability-window start before START is processed;
++// once per enable session, reset on disable/stop so another attempt can post
++// it again.
++static bool emitAwWindowStart(IOService *controller)
++{
++    uint8_t payload[36] = {};
++    return postRangingMessage(controller, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, payload, sizeof(payload));
++}
++
++IOReturn handleEnable(IOService *controller, const void *data)
++{
++    if (!enabled() || !sLock)
++        return kIOReturnUnsupported;
++    // A NULL request is kIOReturnInvalid (0xe0000001).
++    if (!data)
++        return kIOReturnInvalid;
++    uint32_t enable = readU32(data, 4);
++    bool postAwStart = false;
++    char suffix[10] = "--";
++    IOLockLock(sLock);
++    // 0 is disable and any nonzero value is enable. It never touches the
++    // ranging-active flag; only START/STOP do.
++    sEnableValue = enable;
++    if (enable != 0) {
++        if (!sAwWindowPosted) {
++            sAwWindowPosted = true;
++            postAwStart = true;
++        }
++    } else {
++        sAwWindowPosted = false;
++        sPendingEmit = 0;
++    }
++    if (sPeerSeen)
++        peerSuffix(sPeerMac, suffix);
++    snprintf(sLast, sizeof(sLast), "enable=%u active=%d peer %s",
++             enable, int(sRangingActive), suffix);
++    IOLockUnlock(sLock);
++    if (postAwStart && !emitAwWindowStart(controller)) {
++        IOLockLock(sLock);
++        if (sEnableValue == enable && sAwWindowPosted)
++            sAwWindowPosted = false;
++        IOLockUnlock(sLock);
++    }
++    publish();
++    return kIOReturnSuccess;
++}
++
++IOReturn handleStart(IOService *controller, const void *data)
++{
++    (void)controller;
++    if (!enabled() || !sLock)
++        return kIOReturnUnsupported;
++    if (!data)
++        return kIOReturnInvalid;
++    const uint32_t start = readU32(data, 4);
++    const bool wantActive = start != 0;
++    uint32_t required = 0;
++    uint8_t peer[6] = {};
++    uint8_t channel = 0;
++    uint16_t bandwidth = 0;
++    uint32_t interval = 0;
++    uint16_t count = 0;
++    char suffix[10] = "--";
++    if (wantActive) {
++        required = readU32(data, 0x14);
++        memcpy(peer, static_cast<const uint8_t *>(data) + 0x32, sizeof(peer));
++        peerSuffix(peer, suffix);
++        channel = static_cast<const uint8_t *>(data)[0x38];
++        bandwidth = readU16(data, 0x3a);
++        // Native: the low word of the dword at +0x88, default 500 when zero,
++        // masked to 16 bits; the count at +0x8a defaults to 128.
++        interval = readU32(data, 0x88) & 0xffff;
++        if (interval == 0)
++            interval = 500;
++        count = readU16(data, 0x8a);
++        if (count == 0)
++            count = 128;
++    }
++    IOLockLock(sLock);
++    // State machine: the ranging-active flag is compared against
++    // (start_stop == 0), so START is accepted only while inactive and STOP
++    // only while active; anything else is kIOReturnBadArgument (0xe00002c2).
++    if (wantActive == sRangingActive) {
++        snprintf(sLast, sizeof(sLast), "%s refused: already %s",
++                 wantActive ? "start" : "stop", wantActive ? "active" : "inactive");
++        IOLockUnlock(sLock);
++        publish();
++        return kIOReturnBadArgument;
++    }
++    if (wantActive && required == 0) {
++        snprintf(sLast, sizeof(sLast), "start refused: required=0");
++        IOLockUnlock(sLock);
++        publish();
++        return kIOReturnInvalid;
++    }
++    if (wantActive) {
++        memcpy(sPeerMac, peer, sizeof(sPeerMac));
++        sPeerSeen = true;
++        snprintf(sLast, sizeof(sLast), "start chan=%u bw=%u int=%u cnt=%u peer %s",
++                 channel, bandwidth, interval, count, suffix);
++    } else {
++        sPendingEmit = 0;
++        snprintf(sLast, sizeof(sLast), "stop");
++    }
++    sRangingActive = wantActive;
++    IOLockUnlock(sLock);
++    publish();
++    return kIOReturnSuccess;
++}
++
++IOReturn handleAuthenticate(IOService *controller, const void *data)
++{
++    (void)controller;
++    if (!enabled() || !sLock)
++        return kIOReturnUnsupported;
++    // A NULL request or a zero key length is kIOReturnInvalid.
++    if (!data)
++        return kIOReturnInvalid;
++    const uint32_t role = readU32(data, 4);
++    const uint16_t keyLen = readU16(data, 0x70);
++    uint8_t peer[6] = {};
++    memcpy(peer, static_cast<const uint8_t *>(data) + 0x22, sizeof(peer));
++    char suffix[10] = "--";
++    peerSuffix(peer, suffix);
++    IOLockLock(sLock);
++    sAuthRole = role;
++    sAuthKeyLen = keyLen;
++    // The key blob at +0x30 is never copied out or logged, only its length:
++    // there is no real ranging path here, and key material must not reach
++    // the registry or the log.
++    if (keyLen == 0) {
++        snprintf(sLast, sizeof(sLast), "auth role=%u refused: no key", role);
++        IOLockUnlock(sLock);
++        publish();
++        return kIOReturnInvalid;
++    }
++    memcpy(sPeerMac, peer, sizeof(sPeerMac));
++    sPeerSeen = true;
++    snprintf(sLast, sizeof(sLast), "authRole=%u keyLen=%u peer %s", role, keyLen, suffix);
++    IOLockUnlock(sLock);
++    publish();
++    if (role == 3)
++        scheduleAuthNotifications(peer);
++    return kIOReturnSuccess;
++}
++} // namespace AutoUnlockRanging
++
+@@ -615,0 +1098,7 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
++IOReturn ItlAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *)
++{
++    if (!AutoUnlockRanging::enabled())
++        return unsupported("setP2P_COEX_PROTECTION");
++    return kIOReturnSuccess;
++}
++
+@@ -2351,0 +2841 @@ void AirportItlwm::releaseAll()
++    AutoUnlockRanging::stop();
+@@ -2809,0 +3300 @@ bool AirportItlwm::init(OSDictionary *properties)
++    AutoUnlockRanging::init(this);
+@@ -3322,0 +3814 @@ void AirportItlwm::free()
++    AutoUnlockRanging::cleanup();
+@@ -3917,0 +4410,4 @@ getCARD_CAPABILITIES(OSObject *object,
++    if (AutoUnlockRanging::enabled()) {
++        cd->capabilities[7] |= static_cast<uint8_t>(AutoUnlockRanging::kCapsMask);
++        cd->capabilities[4] |= 0x01;
++    }

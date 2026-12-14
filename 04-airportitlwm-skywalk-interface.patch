@@ -1,0 +1,19 @@
+diff --git a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+index 9539a9f..950d892 100644
+--- a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -24,0 +25 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version);
++#include "AutoUnlockRanging.hpp"
+@@ -374,3 +375,9 @@ public:
+-    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+-    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+-    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
++        return AutoUnlockRanging::handleEnable(instance, data);
++    }
++    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
++        return AutoUnlockRanging::handleStart(instance, data);
++    }
++    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
++        return AutoUnlockRanging::handleAuthenticate(instance, data);
++    }
