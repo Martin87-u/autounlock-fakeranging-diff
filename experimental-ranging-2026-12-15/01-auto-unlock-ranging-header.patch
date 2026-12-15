@@ -1,0 +1,45 @@
+diff --git a/ForbiddenItlwm/AutoUnlockRanging.hpp b/ForbiddenItlwm/AutoUnlockRanging.hpp
+new file mode 100644
+index 0000000..818d68c
+--- /dev/null
++++ b/ForbiddenItlwm/AutoUnlockRanging.hpp
+@@ -0,0 +1,39 @@
++//
++//  AutoUnlockRanging.hpp
++//  Opt-in experimental Auto Unlock ranging (issue #85).
++//
++//  WARNING: This path synthesizes ranging results (distance 0) instead of a
++//  real distance measurement. It is intended only as an explicit
++//  experiment enabled by the -itlawdlfakeranging boot argument on verified
++//  builds and must not be treated as secure proximity verification.
++//
++//  When enabled, the driver advertises the Auto Unlock capability bits,
++//  acknowledges RANGING_ENABLE/START/AUTHENTICATE with the native state
++//  machine, posts a synthetic AWDL availability-window start before START, and
++//  emits the authentication-done and measurement notifications so the unlock
++//  flow can complete. Peer addresses are published only as their last two
++//  bytes; the authenticate key is never copied out or logged, only its length.
++//  All state lives in AirportItlwmV2.cpp.
++//
++
++#ifndef AutoUnlockRanging_hpp
++#define AutoUnlockRanging_hpp
++
++#include <IOKit/IOService.h>
++
++namespace AutoUnlockRanging {
++
++constexpr unsigned kCapsMask = 132;
++
++void init(IOService *owner);
++void stop();
++void cleanup();
++bool enabled();
++
++IOReturn handleEnable(IOService *controller, const void *data);
++IOReturn handleStart(IOService *controller, const void *data);
++IOReturn handleAuthenticate(IOService *controller, const void *data);
++
++} // namespace AutoUnlockRanging
++
++#endif /* AutoUnlockRanging_hpp */

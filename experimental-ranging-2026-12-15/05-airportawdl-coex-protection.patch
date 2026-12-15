@@ -1,0 +1,33 @@
+diff --git a/ForbiddenItlwm/AirportAWDLInterface.hpp b/ForbiddenItlwm/AirportAWDLInterface.hpp
+index d71053b..3a114ee 100644
+--- a/ForbiddenItlwm/AirportAWDLInterface.hpp
++++ b/ForbiddenItlwm/AirportAWDLInterface.hpp
+@@ -136,7 +136,7 @@ public:
+     IOReturn setAWDL_OOB_SEC_PAYLOAD_REQUEST(apple80211_awdl_af_sec_payload_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_OOB_SEC_PAYLOAD_REQUEST"); }
+     IOReturn setLLW_PARAMS(apple80211_llw_params*) ITL_PROTOCOL_OVERRIDE { return unsupported("setLLW_PARAMS"); }
+     IOReturn setTX_RATE(apple80211_tx_rate*) ITL_PROTOCOL_OVERRIDE { return unsupported("setTX_RATE"); }
+-    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE { return unsupported("setP2P_COEX_PROTECTION"); }
++    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE;
+     IOReturn setPSF_DWELL(apple80211_awdl_psf_dwell_params*) ITL_PROTOCOL_OVERRIDE { return unsupported("setPSF_DWELL"); }
+ #if __IO80211_TARGET != __MAC_14_4   // Sonoma's AWDL protocol has no setAWDL_CONFIG (62 methods, not 63)
+     IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_CONFIG"); }
+@@ -162,6 +162,9 @@ private:
+     }
+     ItlAWDLFrameTemplate frameTemplate;
+     uint8_t localFrameAddress[6] = {};
++#if __IO80211_TARGET != __MAC_14_4   // only setMacAddress uses it, and Sonoma has no such virtual
++    uint32_t addressSetCalls = 0;
++#endif
+     bool dataCopyProbeEnabled = false;
+     unsigned dataCopyAttempts = 0, dataCopySuccess = 0;
+     bool dataDeliverEnabled = false;
+@@ -213,9 +216,6 @@ private:
+     bool dataTransmitEnabled = false;
+     ItlAWDLNativeState nativeState;
+     unsigned oobRequests = 0;
+-#if __IO80211_TARGET != __MAC_14_4   // setMacAddress isn't a virtual on Sonoma
+-    unsigned addressSetCalls = 0;
+-#endif
+     bool oobSampled = false, debugFlagsSet = false, debugFlagsWanted = false;
+     IOReturn noteOobRequest(const apple80211_awdl_oob_request *, const char *);
+     // Native 25G241 layout read from both the sender and Apple's Broadcom handler:

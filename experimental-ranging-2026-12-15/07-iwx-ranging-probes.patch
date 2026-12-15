@@ -1,0 +1,1569 @@
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index 75f1f31..75adc08 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -1125,6 +1125,7 @@ static void awdlStopTimers();
+ #include <sys/_task.h>
+ #include <sys/pcireg.h>
+ #include <net80211/ieee80211_priv.h>
++#include <crypto/aes.h>
+ #include <pexpert/pexpert.h>
+ 
+ #define super ItlHalService
+@@ -2449,6 +2450,93 @@ iwx_pnvm_free(struct iwx_fw_info *fw)
+ //    XYLog("onLoadFW wakeupOn");
+ //}
+ 
++// Experimental in-memory firmware section patches, gated by boot arg
++// -itlawdlfwtest. The embedded firmware image is a decompressed TLV blob;
++// SEC_RT section payloads are later copied to DMA by iwx_init_fw_sec().
++// Test hook for LMAC time-sync context writers:
++//   - make the RX context writer force event kind=2 (0x67 measurement)
++//   - make the second context writer force event kind=2 as well
++// Both patches replace the event-kind/branch setup with mov_s r0,2;
++// st_s r0,[r13,4] and validate the original bytes before applying.
++struct ItlFwSectionPatch {
++    const char *name;
++    uint32_t devoff;
++    uint32_t offset;
++    const uint8_t *expected;
++    const uint8_t *replacement;
++    size_t length;
++};
++static const uint8_t itlFwRxKindBranchExpected[] = { 0x17, 0x08, 0xb5, 0x00 };
++static const uint8_t itlFwRxKindStoreExpected[] = { 0x04, 0x1d, 0xc1, 0x10 };
++static const uint8_t itlFwKind2Replacement[] = { 0x02, 0xd8, 0x01, 0xa5 };
++static const struct ItlFwSectionPatch itlFwSectionPatches[] = {
++    {
++        "lmac-rx-kind2",
++        0x004c8000, 0x6e0c,
++        itlFwRxKindBranchExpected, itlFwKind2Replacement,
++        sizeof(itlFwKind2Replacement),
++    },
++    {
++        "lmac-kind2b",
++        0x004c8000, 0x6e42,
++        itlFwRxKindStoreExpected, itlFwKind2Replacement,
++        sizeof(itlFwKind2Replacement),
++    },
++};
++static bool itlFwPatchEnabled()
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        int dummy = 0;
++        enabled = PE_parse_boot_argn("-itlawdlfwtest", &dummy, sizeof(dummy)) ? 1 : 0;
++    }
++    return enabled == 1;
++}
++static int itlFwApplySectionPatches(struct iwx_softc *sc, uint8_t *tlv_data, size_t tlv_len)
++{
++    static bool statePublished = false;
++    if (!statePublished) {
++        statePublished = true;
++        if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot())
++            root->setProperty("ITLFirmwarePatch", itlFwPatchEnabled() ? "enabled" : "disabled");
++    }
++    if (!itlFwPatchEnabled() || tlv_len < sizeof(uint32_t))
++        return 0;
++    uint32_t devoff;
++    static uint32_t seenCount = 0;
++    char devText[16];
++    memcpy(&devoff, tlv_data, sizeof(devoff));
++    devoff = le32toh(devoff);
++    snprintf(devText, sizeof(devText), "%x", devoff);
++    if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot()) {
++        char countText[16];
++        seenCount++;
++        snprintf(countText, sizeof(countText), "%u", seenCount);
++        root->setProperty("ITLFirmwarePatchDev", devText);
++        root->setProperty("ITLFirmwarePatchCalls", countText);
++        if (seenCount == 1)
++            root->setProperty("ITLFirmwarePatchFirst", devText);
++        root->setProperty("ITLFirmwarePatchHit", devText);
++    }
++    for (size_t i = 0; i < nitems(itlFwSectionPatches); i++) {
++        const struct ItlFwSectionPatch *p = &itlFwSectionPatches[i];
++        if (p->devoff != devoff)
++            continue;
++        if (p->offset > tlv_len - sizeof(uint32_t) ||
++            p->length > tlv_len - sizeof(uint32_t) - p->offset)
++            continue;
++        uint8_t *target = tlv_data + sizeof(uint32_t) + p->offset;
++        if (memcmp(target, p->expected, p->length) != 0)
++            continue;
++        memcpy(target, p->replacement, p->length);
++        XYLog("%s: firmware patch %s applied (section 0x%x offset 0x%x len %zu)\n",
++              DEVNAME(sc), p->name, devoff, p->offset, p->length);
++        if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot())
++            root->setProperty("ITLFirmwarePatch", p->name);
++    }
++    return 0;
++}
++
+ int ItlIwx::
+ iwx_read_firmware(struct iwx_softc *sc)
+ {
+@@ -2602,6 +2690,9 @@ iwx_read_firmware(struct iwx_softc *sc)
+                 break;
+             }
+             case IWX_UCODE_TLV_SEC_RT:
++                err = itlFwApplySectionPatches(sc, (uint8_t *)tlv_data, tlv_len);
++                if (err)
++                    goto parse_out;
+                 err = iwx_firmware_store_section(sc,
+                                                  IWX_UCODE_TYPE_REGULAR, (uint8_t *)tlv_data, tlv_len);
+                 if (err)
+@@ -9489,6 +9580,1260 @@ awdlCoexTxTimeout(void *arg)
+         task_add(systq, &awdlCoexTxTaskEntry);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Diagnostic ranging probes (issue #85). Off unless -itlawdltofprobe or
++// -itlawdltsprobe is in boot-args. They only send documented Intel firmware
++// commands and sentinel public action frames. When AUTHENTICATE supplies a
++// ranging key, the first 32 bytes are kept only in private driver memory
++// for a protected CCMP probe (never logged or published). Results are
++// published in ITLRangingProbe (peer suffix only).
++// ---------------------------------------------------------------------------
++enum {
++    kItlRangingProbeTof = 1,
++    kItlRangingProbeTimeSync = 2,
++};
++static uint32_t itlRangingProbeMask()
++{
++    static uint32_t mask = 0xffffffffU;
++    if (mask == 0xffffffffU) {
++        uint32_t value = 0;
++        int dummy = 0;
++        if (PE_parse_boot_argn("-itlawdltofprobe", &dummy, sizeof(dummy)))
++            value |= kItlRangingProbeTof;
++        if (PE_parse_boot_argn("-itlawdltsprobe", &dummy, sizeof(dummy)))
++            value |= kItlRangingProbeTimeSync;
++        mask = value;
++    }
++    return mask;
++}
++
++struct ItlProbeTofConfigCmd {
++    uint8_t tof_disabled;
++    uint8_t one_sided_disabled;
++    uint8_t is_debug_mode;
++    uint8_t is_buf_required;
++} __packed;
++struct ItlProbeTofAbortCmd {
++    uint8_t request_id;
++    uint8_t reserved[3];
++} __packed;
++struct ItlProbeTofApEntryV9 {
++    uint32_t initiator_ap_flags;
++    uint8_t channel_num;
++    uint8_t format_bw;
++    uint8_t ctrl_ch_position;
++    uint8_t ftmr_max_retries;
++    uint8_t bssid[6];
++    uint16_t burst_period;
++    uint8_t samples_per_burst;
++    uint8_t num_of_bursts;
++    uint8_t sta_id;
++    uint8_t cipher;
++    uint8_t hltk[32];
++    uint8_t tk[32];
++    uint16_t calib[5];
++    uint16_t beacon_interval;
++    uint8_t rx_pn[6];
++    uint8_t tx_pn[6];
++    uint8_t r2i_ndp_params;
++    uint8_t i2r_ndp_params;
++    uint8_t r2i_max_total_ltf;
++    uint8_t i2r_max_total_ltf;
++    uint8_t bss_color;
++    uint8_t band;
++    uint16_t min_time_between_msr;
++} __packed;
++struct ItlProbeTofRangeReqV13 {
++    uint32_t initiator_flags;
++    uint8_t request_id;
++    uint8_t num_of_ap;
++    uint8_t range_req_bssid[6];
++    uint8_t macaddr_mask[6];
++    uint8_t macaddr_template[6];
++    uint32_t req_timeout_ms;
++    uint32_t tsf_mac_id;
++    struct ItlProbeTofApEntryV9 ap[5];
++} __packed;
++struct ItlProbeTofRspPrefix {
++    uint8_t request_id;
++    uint8_t num_of_aps;
++    uint8_t last_report;
++    uint8_t reserved;
++    uint8_t bssid[6];
++    uint8_t measure_status;
++    uint8_t measure_bw;
++    uint32_t rtt;
++    uint32_t rtt_variance;
++    uint32_t rtt_spread;
++    int8_t rssi;
++    uint8_t rssi_spread;
++    uint8_t last_burst;
++    uint8_t refusal_period;
++} __packed;
++struct ItlProbeTimeSyncCfg {
++    uint32_t protocols;
++    uint8_t peer_addr[6];
++    uint8_t reserved[2];
++} __packed;
++struct ItlProbeTimeMsmtNotify {
++    uint8_t peer_addr[6];
++    uint8_t reserved[2];
++    uint32_t dialog_token;
++    uint32_t followup_dialog_token;
++    uint32_t t1_hi;
++    uint32_t t1_lo;
++    uint32_t t1_max_err;
++    uint32_t t4_hi;
++    uint32_t t4_lo;
++    uint32_t t4_max_err;
++    uint32_t t2_hi;
++    uint32_t t2_lo;
++    uint32_t t2_max_err;
++    uint32_t t3_hi;
++    uint32_t t3_lo;
++    uint32_t t3_max_err;
++} __packed;
++struct ItlProbeTimeMsmtCfmNotify {
++    uint8_t peer_addr[6];
++    uint8_t reserved[2];
++    uint32_t dialog_token;
++    uint32_t t1_hi;
++    uint32_t t1_lo;
++    uint32_t t1_max_err;
++    uint32_t t4_hi;
++    uint32_t t4_lo;
++    uint32_t t4_max_err;
++} __packed;
++static_assert(sizeof(struct ItlProbeTofApEntryV9) == 0x74, "TOF AP entry v9 size");
++static_assert(sizeof(struct ItlProbeTofRangeReqV13) == 0x264, "TOF range req v13 size");
++
++struct ItlRangingProbeState {
++    uint32_t peerGen;
++    uint32_t tofGen, tofReqTried, tofConfigTried, tofAbortTried, tofNotifCount;
++    int32_t tofConfigErr, tofAbortErr, tofReqErr;
++    uint8_t tofReqId;
++    uint32_t tofNotifLen, tofLastRequestId, tofLastNumAps, tofLastReport, tofStatus;
++    uint32_t tofRtt, tofRttVar, tofRttSpread, tofConfidence;
++    int32_t tofRssi;
++    uint32_t tsGen, tsConfigTried, tsSentFrames, tsSendFailures;
++    int32_t tsConfigErr;
++    uint32_t tsFtmGen, tsFtmReqGen, tsTmGen, tsCat9RespGen, tsCat9ReqGen, tsAppleRespGen, tsAppleReqGen;
++    uint32_t tsProtGen, tsProtCompactGen, tsUnprotFullGen;
++    uint32_t tsProtMask;
++    uint32_t tsProtSentFrames, tsProtSendFailures;
++    uint32_t tsKeyGen, tsKeyInstallTried;
++    int32_t tsKeyInstallErr;
++    uint32_t tsKeyInstallStatus, tsKeyInstallFlags, tsKeyInstallToken, tsKeyInstallKeyGen;
++    int tsKeyInstallScGen;
++    uint32_t tsRxSeen, tsRxDecryptOk, tsRxDecryptFail, tsRxFtmOk, tsRxParseFail;
++    uint32_t tsRxLastLen, tsRxLastBodyLen, tsRxLastDlg, tsRxLastFollow;
++    uint32_t tsRxLastTodErr, tsRxLastToaErr, tsRxLastGp2, tsRxLastTsf;
++    uint64_t tsRxLastTod, tsRxLastToa, tsRxLastHostUS, tsRxLastUS;
++    char tsRxBodyHex[320];
++    uint32_t tsFollowSent, tsFollowFail;
++    uint32_t tsCat4TestSent;
++    struct ItlProbeRxSample {
++        uint32_t len, bl, dlg, ful, te, ae, gp2, tsf;
++        uint64_t tod, toa, hus;
++    } rxSamples[128];
++    uint32_t rxSampleCount;
++    struct ItlProbeCfmSample {
++        uint64_t t1, t4, recvUS, sendUS;
++        uint32_t t1err, t4err, dlg, len;
++    } cfmSamples[64];
++    uint32_t cfmSampleCount;
++    struct ItlProbeBlkSample {
++        uint32_t b50, b52, b53, b55, b56;
++        int32_t b58, b60;
++        uint32_t b62, b64, b65, b69, nz73;
++        uint64_t toa, hus;
++    } blkSamples[64];
++    uint32_t blkSampleCount;
++    struct ItlProbeNotifSample {
++        uint32_t len, dlg, ful;
++        uint32_t t1err, t4err, t2err, t3err;
++        uint64_t t1, t2, t3, t4, hus;
++    } notifSamples[64];
++    uint32_t notifSampleCount;
++    uint64_t tsLastProtSendUS;
++    uint32_t tsNotifCount, tsCfmCount, tsLastLen, tsLastKind, tsLastDialog;
++    uint32_t tsCfmMask, tsNotifMask;
++    uint64_t tsT1, tsT2, tsT3, tsT4;
++    uint64_t tsHoldUntilUS, tsNextTryUS;
++    uint64_t lastPublishUS;
++    bool dirty;
++};
++static struct ItlRangingProbeState itlProbe;
++static bool awdlRangingProbeSending;
++static bool awdlRangingProbeProtected;
++static bool awdlRangingProbeSwEncrypt;
++static uint32_t itlProbeSwEncryptSeq;
++static uint8_t itlProbePeer[6];
++static volatile uint32_t itlProbePeerSeq;
++static uint32_t itlProbePeerGen;
++static uint8_t itlProbeKey[32];
++static volatile uint32_t itlProbeKeySeq;
++static uint32_t itlProbeKeyGen, itlProbeKeyBytes;
++
++void itlRangingProbePeerNote(const uint8_t *peer)
++{
++    if (!peer)
++        return;
++    const uint32_t seq = __atomic_load_n(&itlProbePeerSeq, __ATOMIC_RELAXED);
++    __atomic_store_n(&itlProbePeerSeq, seq + 1, __ATOMIC_RELEASE);
++    memcpy(itlProbePeer, peer, sizeof(itlProbePeer));
++    __atomic_add_fetch(&itlProbePeerGen, 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&itlProbePeerSeq, seq + 2, __ATOMIC_RELEASE);
++}
++
++void itlRangingProbeKeyNote(const uint8_t *key, size_t keyLen)
++{
++    if (!itlRangingProbeMask() || !key || keyLen < 16)
++        return;
++    uint8_t copy[32];
++    memset(copy, 0, sizeof(copy));
++    const size_t n = keyLen < sizeof(copy) ? keyLen : sizeof(copy);
++    memcpy(copy, key, n);
++    const uint32_t seq = __atomic_load_n(&itlProbeKeySeq, __ATOMIC_RELAXED);
++    __atomic_store_n(&itlProbeKeySeq, seq + 1, __ATOMIC_RELEASE);
++    memcpy(itlProbeKey, copy, sizeof(itlProbeKey));
++    itlProbeKeyBytes = uint32_t(n);
++    __atomic_add_fetch(&itlProbeKeyGen, 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&itlProbeKeySeq, seq + 2, __ATOMIC_RELEASE);
++    memset(copy, 0, sizeof(copy));
++}
++
++static bool itlRangingProbePeer(uint32_t *gen, uint8_t *peer)
++{
++    const uint32_t seq1 = __atomic_load_n(&itlProbePeerSeq, __ATOMIC_ACQUIRE);
++    if (!itlProbePeerGen || (seq1 & 1))
++        return false;
++    memcpy(peer, itlProbePeer, sizeof(itlProbePeer));
++    if (gen)
++        *gen = itlProbePeerGen;
++    const uint32_t seq2 = __atomic_load_n(&itlProbePeerSeq, __ATOMIC_ACQUIRE);
++    return seq1 == seq2;
++}
++
++static bool itlRangingProbeKey(uint32_t *gen, uint8_t *key, uint32_t *keyLen)
++{
++    const uint32_t seq1 = __atomic_load_n(&itlProbeKeySeq, __ATOMIC_ACQUIRE);
++    if (!itlProbeKeyGen || (seq1 & 1))
++        return false;
++    memcpy(key, itlProbeKey, sizeof(itlProbeKey));
++    if (gen)
++        *gen = itlProbeKeyGen;
++    if (keyLen)
++        *keyLen = itlProbeKeyBytes;
++    const uint32_t seq2 = __atomic_load_n(&itlProbeKeySeq, __ATOMIC_ACQUIRE);
++    return seq1 == seq2;
++}
++
++static void itlRangingProbePeerSuffix(const uint8_t *peer, char *out, size_t size)
++{
++    snprintf(out, size, "..:%02x:%02x", peer[4], peer[5]);
++}
++
++static void itlRangingProbePublish()
++{
++    if (!itlRangingProbeMask())
++        return;
++    uint32_t gen = 0;
++    uint8_t peer[6] = {};
++    char peerText[10] = "--";
++    if (itlRangingProbePeer(&gen, peer))
++        itlRangingProbePeerSuffix(peer, peerText, sizeof(peerText));
++    static char text[16384];
++    size_t textLen = snprintf(text, sizeof(text),
++             "peer %s gen=%u tof[c=%u/%d a=%u/%d r=%u/%d id=%u notif=%u len=%u st=%u rtt=%u var=%u spr=%u rssi=%d conf=%u] "
++             "ts[c=%u/%d sent=%u bad=%u notif=%u cfm=%u cmask=0x%x nmask=0x%x fm=%u/%u/%u/%u/%u/%u/%u kind=%u dlg=%u t1=%llu t4=%llu t2=%llu t3=%llu] "
++             "ccmp[key=%u inst=%u/%d/%u f=%u prot=%u/%u pm=0x%x] "
++             "rx[seen=%u ok=%u fail=%u ftm=%u pf=%u len=%u bl=%u dlg=%u ful=%u "
++             "tod=%llu toa=%llu te=%u ae=%u gp2=%u tsf=%u hus=%llu fu=%u/%u]",
++             peerText, gen,
++             itlProbe.tofConfigTried, (int)itlProbe.tofConfigErr,
++             itlProbe.tofAbortTried, (int)itlProbe.tofAbortErr,
++             itlProbe.tofReqTried, (int)itlProbe.tofReqErr,
++             unsigned(itlProbe.tofReqId), itlProbe.tofNotifCount, itlProbe.tofNotifLen,
++             itlProbe.tofStatus, itlProbe.tofRtt, itlProbe.tofRttVar, itlProbe.tofRttSpread,
++             (int)itlProbe.tofRssi, itlProbe.tofConfidence,
++             itlProbe.tsConfigTried, (int)itlProbe.tsConfigErr,
++             itlProbe.tsSentFrames, itlProbe.tsSendFailures,
++             itlProbe.tsNotifCount, itlProbe.tsCfmCount,
++             itlProbe.tsCfmMask, itlProbe.tsNotifMask,
++             itlProbe.tsFtmGen ? 1U : 0U, itlProbe.tsFtmReqGen ? 1U : 0U, itlProbe.tsTmGen ? 1U : 0U,
++             itlProbe.tsCat9RespGen ? 1U : 0U, itlProbe.tsCat9ReqGen ? 1U : 0U,
++             itlProbe.tsAppleRespGen ? 1U : 0U, itlProbe.tsAppleReqGen ? 1U : 0U,
++             itlProbe.tsLastKind, itlProbe.tsLastDialog,
++             (unsigned long long)itlProbe.tsT1, (unsigned long long)itlProbe.tsT4,
++             (unsigned long long)itlProbe.tsT2, (unsigned long long)itlProbe.tsT3,
++             itlProbe.tsKeyGen, itlProbe.tsKeyInstallTried, (int)itlProbe.tsKeyInstallErr,
++             itlProbe.tsKeyInstallStatus, itlProbe.tsKeyInstallFlags,
++             itlProbe.tsProtSentFrames, itlProbe.tsProtSendFailures, itlProbe.tsProtMask,
++             itlProbe.tsRxSeen, itlProbe.tsRxDecryptOk, itlProbe.tsRxDecryptFail,
++             itlProbe.tsRxFtmOk, itlProbe.tsRxParseFail, itlProbe.tsRxLastLen,
++             itlProbe.tsRxLastBodyLen, itlProbe.tsRxLastDlg, itlProbe.tsRxLastFollow,
++             (unsigned long long)itlProbe.tsRxLastTod, (unsigned long long)itlProbe.tsRxLastToa,
++             itlProbe.tsRxLastTodErr, itlProbe.tsRxLastToaErr, itlProbe.tsRxLastGp2,
++             itlProbe.tsRxLastTsf, (unsigned long long)itlProbe.tsRxLastHostUS,
++             itlProbe.tsFollowSent, itlProbe.tsFollowFail);
++    if (textLen < sizeof(text) && itlProbe.tsRxBodyHex[0]) {
++        textLen += snprintf(text + textLen, sizeof(text) - textLen, " bh=%s", itlProbe.tsRxBodyHex);
++    }
++    if (textLen < sizeof(text)) {
++        textLen += snprintf(text + textLen, sizeof(text) - textLen, " rxs[");
++        for (uint32_t i = 0; i < itlProbe.rxSampleCount && i < 128 && textLen < sizeof(text); ++i) {
++            const auto &s = itlProbe.rxSamples[i];
++            textLen += snprintf(text + textLen, sizeof(text) - textLen,
++                                "%s%u/%u/%u/%llu/%llu/%u/%u/%u/%u/%llu",
++                                i ? ";" : "", s.bl, s.dlg, s.ful,
++                                (unsigned long long)s.tod, (unsigned long long)s.toa,
++                                s.te, s.ae, s.gp2, s.tsf, (unsigned long long)s.hus);
++        }
++        if (textLen < sizeof(text))
++            textLen += snprintf(text + textLen, sizeof(text) - textLen, "]");
++    }
++    if (textLen < sizeof(text) && itlProbe.cfmSampleCount) {
++        textLen += snprintf(text + textLen, sizeof(text) - textLen, " cfms[");
++        for (uint32_t i = 0; i < itlProbe.cfmSampleCount && i < 64 && textLen < sizeof(text); ++i) {
++            const auto &c = itlProbe.cfmSamples[i];
++            textLen += snprintf(text + textLen, sizeof(text) - textLen,
++                                "%s%llu/%llu/%u/%u/%u/%llu/%llu",
++                                i ? ";" : "",
++                                (unsigned long long)c.t1, (unsigned long long)c.t4,
++                                c.t1err, c.t4err, c.dlg,
++                                (unsigned long long)c.sendUS, (unsigned long long)c.recvUS);
++        }
++        if (textLen < sizeof(text))
++            textLen += snprintf(text + textLen, sizeof(text) - textLen, "]");
++    }
++    if (textLen < sizeof(text) && itlProbe.blkSampleCount) {
++        textLen += snprintf(text + textLen, sizeof(text) - textLen, " blks[");
++        for (uint32_t i = 0; i < itlProbe.blkSampleCount && i < 64 && textLen < sizeof(text); ++i) {
++            const auto &b = itlProbe.blkSamples[i];
++            textLen += snprintf(text + textLen, sizeof(text) - textLen,
++                                "%s%u/%u/%u/%u/%u/%d/%d/%u/%u/%u/%u/%u/%llu/%llu",
++                                i ? ";" : "", b.b50, b.b52, b.b53, b.b55, b.b56,
++                                b.b58, b.b60, b.b62, b.b64, b.b65, b.b69, b.nz73,
++                                (unsigned long long)b.toa, (unsigned long long)b.hus);
++        }
++        if (textLen < sizeof(text))
++            textLen += snprintf(text + textLen, sizeof(text) - textLen, "]");
++    }
++    if (textLen < sizeof(text) && itlProbe.notifSampleCount) {
++        textLen += snprintf(text + textLen, sizeof(text) - textLen, " nts[");
++        for (uint32_t i = 0; i < itlProbe.notifSampleCount && i < 64 && textLen < sizeof(text); ++i) {
++            const auto &n = itlProbe.notifSamples[i];
++            textLen += snprintf(text + textLen, sizeof(text) - textLen,
++                                "%s%u/%u/%u/%llu/%llu/%llu/%llu/%u/%u/%u/%u/%llu",
++                                i ? ";" : "", n.len, n.dlg, n.ful,
++                                (unsigned long long)n.t1, (unsigned long long)n.t4,
++                                (unsigned long long)n.t2, (unsigned long long)n.t3,
++                                n.t1err, n.t4err, n.t2err, n.t3err,
++                                (unsigned long long)n.hus);
++        }
++        if (textLen < sizeof(text))
++            textLen += snprintf(text + textLen, sizeof(text) - textLen, "]");
++    }
++    if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot())
++        root->setProperty("ITLRangingProbe", text);
++    itlProbe.lastPublishUS = awdlUptimeUS();
++    itlProbe.dirty = false;
++}
++
++static void itlRangingProbeSendTof(ItlIwx *that, struct iwx_softc *sc, const uint8_t *peer, uint32_t gen)
++{
++    struct ItlProbeTofConfigCmd cfg;
++    memset(&cfg, 0, sizeof(cfg));
++    int err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(1, 8, 0), 0, sizeof(cfg), &cfg);
++    itlProbe.tofConfigTried++;
++    itlProbe.tofConfigErr = int32_t(err);
++
++    if (itlProbe.tofReqTried && itlProbe.tofReqId) {
++        struct ItlProbeTofAbortCmd abort;
++        memset(&abort, 0, sizeof(abort));
++        abort.request_id = itlProbe.tofReqId;
++        err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(2, 8, 0), 0, sizeof(abort), &abort);
++        itlProbe.tofAbortTried++;
++        itlProbe.tofAbortErr = int32_t(err);
++    }
++
++    struct ItlProbeTofRangeReqV13 req;
++    memset(&req, 0, sizeof(req));
++    static uint8_t nextReqId = 0x41;
++    req.request_id = nextReqId++;
++    if (!req.request_id)
++        req.request_id = nextReqId++;
++    req.num_of_ap = 1;
++    memset(req.range_req_bssid, 0xff, sizeof(req.range_req_bssid));
++    memset(req.macaddr_mask, 0, sizeof(req.macaddr_mask));
++    memcpy(req.macaddr_template, awdlCoexAddrKnown ? awdlCoexAddr : sc->sc_ic.ic_myaddr,
++           sizeof(req.macaddr_template));
++    req.initiator_flags = htole32(1U << 20);   // NON_ASAP_SUPPORT
++    req.req_timeout_ms = htole32(5000);
++    req.tsf_mac_id = htole32(0xff);
++    struct ItlProbeTofApEntryV9 *ap = &req.ap[0];
++    ap->initiator_ap_flags = htole32(1U << 4); // DYN_ACK
++    ap->channel_num = kAwdlSchedCh6Channel;
++    ap->format_bw = 0;                         // legacy, 20 MHz
++    ap->ctrl_ch_position = 0;
++    ap->ftmr_max_retries = 3;
++    memcpy(ap->bssid, peer, sizeof(ap->bssid));
++    ap->burst_period = 0;
++    ap->samples_per_burst = 8;
++    ap->num_of_bursts = 0;
++    ap->sta_id = 0xff;
++    ap->cipher = 0;
++    ap->beacon_interval = htole16(100);
++    ap->band = 1;                              // 2.4 GHz
++    ap->min_time_between_msr = 0;
++    itlProbe.tofReqTried++;
++    itlProbe.tofReqId = req.request_id;
++    itlProbe.tofReqErr = 0;
++    itlProbe.tofGen = gen;
++    err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(0, 8, 13), 0, sizeof(req), &req);
++    itlProbe.tofReqErr = int32_t(err);
++    itlProbe.dirty = true;
++}
++
++static void itlRangingProbeSendTsConfig(ItlIwx *that, struct iwx_softc *sc, const uint8_t *peer, uint32_t gen)
++{
++    struct ItlProbeTimeSyncCfg cfg;
++    memset(&cfg, 0, sizeof(cfg));
++    cfg.protocols = htole32(3);                // TM | FTM
++    memcpy(cfg.peer_addr, peer, sizeof(cfg.peer_addr));
++    const int err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(4, IWX_DATA_PATH_GROUP, 1), 0, sizeof(cfg), &cfg);
++    itlProbe.tsConfigTried++;
++    itlProbe.tsConfigErr = int32_t(err);
++    itlProbe.tsGen = gen;
++    itlProbe.tsNextTryUS = 0;
++    itlProbe.tsHoldUntilUS = 0;
++    itlProbe.dirty = true;
++}
++
++static void itlRangingProbeCcmpEncrypt(const uint8_t hdr[24], const uint8_t *pt,
++                                       size_t ptLen, const uint8_t key[16],
++                                       uint64_t pn, uint8_t *out, size_t *outLen);
++static bool itlRangingProbeSendFrame(ItlIwx *that, struct iwx_softc *sc, const uint8_t *peer,
++                                     const uint8_t *body, size_t bodyLen, bool protect = false)
++{
++    if (!awdlCoexAddrKnown || !awdlCoexAddrApplied || !awdlCoexTxStaAdded ||
++        !awdlCoexAdded || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) ||
++        sc->txq[awdlCoexQueue].queued != 0 || awdlCoexInFlight || !sc->sc_ic.ic_bss)
++        return false;
++    if (bodyLen + 24 > 128)
++        return false;
++    uint8_t frame[128];
++    memset(frame, 0, sizeof(frame));
++    frame[0] = 0xd0;                           // management, action
++    frame[1] = protect ? 0x40 : 0x00;          // probe protected CCMP action
++    frame[2] = 0x3c;                           // duration, as native Mac AWDL action frames
++    frame[3] = 0x00;
++    memcpy(frame + 4, peer, 6);                // DA
++    memcpy(frame + 10, awdlCoexAddr, 6);       // SA (awdl0 address)
++    memcpy(frame + 16, kAwdlBssid, 6);         // BSSID (AWDL wildcard, as native)
++    static uint16_t seq;
++    ++seq;
++    frame[22] = uint8_t((seq & 0x0f) << 4);
++    frame[23] = uint8_t(seq >> 4);
++    memcpy(frame + 24, body, bodyLen);
++    const size_t length = 24 + bodyLen;
++    uint8_t wire[160];
++    const uint8_t *txData = frame;
++    size_t txLen = length;
++    bool swEnc = false;
++    uint8_t key[32];
++    if (protect) {
++        uint32_t keyGen = 0, keyLen = 0;
++        if (!itlRangingProbeKey(&keyGen, key, &keyLen)) {
++            memset(key, 0, sizeof(key));
++            return false;
++        }
++        // Software CCMP encrypt with PN0=0x04, PN1=0x21 so that the wire
++        // CCMP header looks like a category-4/action-33 public-action frame
++        // to the transmit time-sync classifier while Watch decrypts it as
++        // the normal protected category-9 request.
++        const uint64_t pn = 0x2104ULL + (uint64_t)(itlProbeSwEncryptSeq++) * 0x10000ULL;
++        size_t outLen = 0;
++        itlRangingProbeCcmpEncrypt(frame, body, bodyLen, key, pn, wire, &outLen);
++        memset(key, 0, sizeof(key));
++        if (outLen > sizeof(wire))
++            return false;
++        txData = wire;
++        txLen = outLen;
++        swEnc = true;
++    }
++    mbuf_t m = nullptr;
++    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
++        return false;
++    if (mbuf_maxlen(m) < txLen) {
++        mbuf_freem(m);
++        return false;
++    }
++    memcpy(mbuf_data(m), txData, txLen);
++    mbuf_setlen(m, txLen);
++    mbuf_pkthdr_setlen(m, txLen);
++    struct ieee80211_node *node = ieee80211_ref_node(sc->sc_ic.ic_bss);
++    if (!node) {
++        mbuf_freem(m);
++        return false;
++    }
++    const bool prevSending = awdlCoexSending;
++    awdlCoexSending = true;
++    awdlRangingProbeSending = true;
++    awdlRangingProbeProtected = protect;
++    awdlRangingProbeSwEncrypt = swEnc;
++    if (protect)
++        itlProbe.tsLastProtSendUS = awdlUptimeUS();
++    const int err = that->iwx_tx(sc, m, node, EDCA_AC_BE, awdlCoexQueue);
++    awdlRangingProbeSwEncrypt = false;
++    awdlRangingProbeProtected = false;
++    awdlRangingProbeSending = false;
++    awdlCoexSending = prevSending;
++    if (err) {
++        ieee80211_release_node(&sc->sc_ic, node);
++        return false;
++    }
++    return true;
++}
++
++static bool itlRangingProbeInstallKey(ItlIwx *that, struct iwx_softc *sc,
++                                      const uint8_t *key, uint32_t keyGen)
++{
++    // Install the AUTH ranging-key prefix (first 16 bytes) as CCMP-128 on the
++    // AWDL listener's station. The key is never logged or published.
++    uint32_t status = 0;
++    int err = 0;
++    for (unsigned mode = 0; mode < 2; ++mode) {
++        struct iwx_add_sta_key_cmd cmd;
++        memset(&cmd, 0, sizeof(cmd));
++        cmd.common.sta_id = IWX_MONITOR_STA_ID;
++        cmd.common.key_offset = 0;
++        uint16_t flags = IWX_STA_KEY_FLG_CCM | IWX_STA_KEY_FLG_WEP_KEY_MAP;
++        if (mode == 0)
++            flags |= IWX_STA_KEY_MFP; // protected management action frames
++        cmd.common.key_flags = htole16(flags);
++        memcpy(cmd.common.key, key, 16);
++        cmd.transmit_seq_cnt = htole64(0);
++        status = 0;
++        err = that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
++        ++itlProbe.tsKeyInstallTried;
++        itlProbe.tsKeyInstallErr = int32_t(err);
++        itlProbe.tsKeyInstallStatus = status;
++        itlProbe.tsKeyInstallFlags = mode == 0 ? 1U : 0U;
++        if (!err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_SUCCESS) {
++            itlProbe.tsKeyInstallKeyGen = keyGen;
++            itlProbe.tsKeyInstallToken = awdlCoexToken;
++            itlProbe.tsKeyInstallScGen = sc->sc_generation;
++            itlProbe.dirty = true;
++            return true;
++        }
++    }
++    itlProbe.dirty = true;
++    return false;
++}
++
++static bool itlRangingProbeRxFrameMatch(const uint8_t *cf, size_t len)
++{
++    if (!(itlRangingProbeMask() & kItlRangingProbeTimeSync) || !cf || len < 40)
++        return false;
++    if (cf[0] != 0xd0 || !(cf[1] & 0x40))
++        return false;
++    if (!awdlCoexAddrKnown || memcmp(cf + 4, awdlCoexAddr, 6) != 0)
++        return false;
++    if (memcmp(cf + 16, kAwdlBssid, 6) != 0)
++        return false;
++    uint32_t gen = 0;
++    uint8_t peer[6] = {};
++    if (!itlRangingProbePeer(&gen, peer))
++        return false;
++    return memcmp(cf + 10, peer, 6) == 0;
++}
++
++static bool itlRangingProbeCcmpDecrypt(const uint8_t *frame, size_t len,
++                                       const uint8_t key[16], uint8_t *out,
++                                       size_t outCap, size_t *plainLen)
++{
++    const size_t hdrlen = 24;
++    if (!frame || len < hdrlen + 8 + 8 || !plainLen)
++        return false;
++    const uint8_t *iv = frame + hdrlen;
++    if (!(iv[3] & 0x20))
++        return false;
++    const uint8_t *ct = frame + hdrlen + 8;
++    const size_t clen = len - hdrlen - 8 - 8;
++    if (clen > outCap)
++        return false;
++    const uint8_t *mic = frame + len - 8;
++    const uint64_t pn = (uint64_t)iv[0] | ((uint64_t)iv[1] << 8) |
++        ((uint64_t)iv[4] << 16) | ((uint64_t)iv[5] << 24) |
++        ((uint64_t)iv[6] << 32) | ((uint64_t)iv[7] << 40);
++    uint8_t auth[32];
++    memset(auth, 0, sizeof(auth));
++    auth[0] = 0;
++    auth[1] = 22;
++    auth[2] = frame[0];
++    auth[3] = frame[1] & ~uint8_t(0x08 | 0x10 | 0x20);
++    memcpy(&auth[4], frame + 4, 6);   // A1
++    memcpy(&auth[10], frame + 10, 6); // A2
++    memcpy(&auth[16], frame + 16, 6); // A3
++    auth[22] = frame[22] & ~uint8_t(0xf0);
++    auth[23] = 0;
++    uint8_t nonce[13];
++    memset(nonce, 0, sizeof(nonce));
++    nonce[0] = 0x10; // robust management frame
++    memcpy(&nonce[1], frame + 10, 6);
++    nonce[7] = uint8_t(pn >> 40);
++    nonce[8] = uint8_t(pn >> 32);
++    nonce[9] = uint8_t(pn >> 24);
++    nonce[10] = uint8_t(pn >> 16);
++    nonce[11] = uint8_t(pn >> 8);
++    nonce[12] = uint8_t(pn);
++
++    uint8_t b[16], a[16], s0[16], s[16];
++    AES_CTX ctx;
++    AES_Setkey(&ctx, key, 16);
++    b[0] = 89;
++    memcpy(&b[1], nonce, 13);
++    b[14] = uint8_t(clen >> 8);
++    b[15] = uint8_t(clen);
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[i];
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[16 + i];
++    AES_Encrypt(&ctx, b, b);
++    a[0] = 1;
++    memcpy(&a[1], nonce, 13);
++    a[14] = 0;
++    a[15] = 0;
++    AES_Encrypt(&ctx, a, s0);
++    uint16_t ctr = 1;
++    a[14] = uint8_t(ctr >> 8);
++    a[15] = uint8_t(ctr);
++    AES_Encrypt(&ctx, a, s);
++    size_t j = 0;
++    for (size_t i = 0; i < clen; ++i) {
++        const uint8_t pt = ct[i] ^ s[j];
++        out[i] = pt;
++        b[j] ^= pt;
++        if (++j < 16)
++            continue;
++        AES_Encrypt(&ctx, b, b);
++        ++ctr;
++        a[14] = uint8_t(ctr >> 8);
++        a[15] = uint8_t(ctr);
++        AES_Encrypt(&ctx, a, s);
++        j = 0;
++    }
++    if (j != 0)
++        AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 8; ++i)
++        b[i] ^= s0[i];
++    uint8_t diff = 0;
++    for (int i = 0; i < 8; ++i)
++        diff |= mic[i] ^ b[i];
++    memset(&ctx, 0, sizeof(ctx));
++    memset(b, 0, sizeof(b));
++    memset(a, 0, sizeof(a));
++    memset(s0, 0, sizeof(s0));
++    memset(s, 0, sizeof(s));
++    memset(auth, 0, sizeof(auth));
++    memset(nonce, 0, sizeof(nonce));
++    if (diff)
++        return false;
++    *plainLen = clen;
++    return true;
++}
++
++static void itlRangingProbeCcmpEncrypt(const uint8_t hdr[24], const uint8_t *pt,
++                                       size_t ptLen, const uint8_t key[16],
++                                       uint64_t pn, uint8_t *out, size_t *outLen)
++{
++    memset(out, 0, 24 + 8 + ptLen + 8);
++    memcpy(out, hdr, 24);
++    out[24] = uint8_t(pn);
++    out[25] = uint8_t(pn >> 8);
++    out[26] = 0;
++    out[27] = 0x20;
++    out[28] = uint8_t(pn >> 16);
++    out[29] = uint8_t(pn >> 24);
++    out[30] = uint8_t(pn >> 32);
++    out[31] = uint8_t(pn >> 40);
++    uint8_t auth[32];
++    memset(auth, 0, sizeof(auth));
++    auth[0] = 0;
++    auth[1] = 22;
++    auth[2] = hdr[0];
++    auth[3] = hdr[1] & ~uint8_t(0x08 | 0x10 | 0x20);
++    memcpy(&auth[4], hdr + 4, 6);
++    memcpy(&auth[10], hdr + 10, 6);
++    memcpy(&auth[16], hdr + 16, 6);
++    auth[22] = hdr[22] & ~uint8_t(0xf0);
++    auth[23] = 0;
++    uint8_t nonce[13];
++    memset(nonce, 0, sizeof(nonce));
++    nonce[0] = 0x10;
++    memcpy(&nonce[1], hdr + 10, 6);
++    nonce[7] = uint8_t(pn >> 40);
++    nonce[8] = uint8_t(pn >> 32);
++    nonce[9] = uint8_t(pn >> 24);
++    nonce[10] = uint8_t(pn >> 16);
++    nonce[11] = uint8_t(pn >> 8);
++    nonce[12] = uint8_t(pn);
++
++    AES_CTX ctx;
++    AES_Setkey(&ctx, key, 16);
++    uint8_t b[16], a[16], s0[16], s[16], blk[16];
++    b[0] = 89;
++    memcpy(&b[1], nonce, 13);
++    b[14] = uint8_t(ptLen >> 8);
++    b[15] = uint8_t(ptLen);
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[i];
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[16 + i];
++    AES_Encrypt(&ctx, b, b);
++    for (size_t off = 0; off < ptLen; off += 16) {
++        memset(blk, 0, sizeof(blk));
++        const size_t n = (ptLen - off) < 16 ? (ptLen - off) : 16;
++        memcpy(blk, pt + off, n);
++        for (int i = 0; i < 16; ++i)
++            b[i] ^= blk[i];
++        AES_Encrypt(&ctx, b, b);
++    }
++    a[0] = 1;
++    memcpy(&a[1], nonce, 13);
++    a[14] = 0;
++    a[15] = 0;
++    AES_Encrypt(&ctx, a, s0);
++    for (int i = 0; i < 8; ++i)
++        b[i] ^= s0[i];
++    memcpy(out + 32 + ptLen, b, 8);
++    uint16_t ctr = 0;
++    for (size_t off = 0; off < ptLen; off += 16) {
++        ++ctr;
++        a[14] = uint8_t(ctr >> 8);
++        a[15] = uint8_t(ctr);
++        AES_Encrypt(&ctx, a, s);
++        const size_t n = (ptLen - off) < 16 ? (ptLen - off) : 16;
++        for (size_t i = 0; i < n; ++i)
++            out[32 + off + i] = pt[off + i] ^ s[i];
++    }
++    memset(&ctx, 0, sizeof(ctx));
++    memset(b, 0, sizeof(b));
++    memset(a, 0, sizeof(a));
++    memset(s0, 0, sizeof(s0));
++    memset(s, 0, sizeof(s));
++    memset(blk, 0, sizeof(blk));
++    memset(auth, 0, sizeof(auth));
++    memset(nonce, 0, sizeof(nonce));
++    *outLen = 24 + 8 + ptLen + 8;
++}
++
++static void itlRangingProbeNoteRxFrame(struct iwx_softc *sc, const uint8_t *cf,
++                                       size_t len, uint32_t gp2, uint32_t tsf,
++                                       uint64_t hostUS)
++{
++    (void)sc;
++    itlProbe.tsRxSeen++;
++    itlProbe.tsRxLastLen = uint32_t(len);
++    itlProbe.tsRxLastGp2 = gp2;
++    itlProbe.tsRxLastTsf = tsf;
++    itlProbe.tsRxLastHostUS = hostUS;
++    itlProbe.tsRxLastUS = hostUS;
++    // Let the work loop act on the reply promptly instead of waiting for the 150 ms TX pacing.
++    itlProbe.tsNextTryUS = 0;
++    itlProbe.dirty = true;
++
++    uint32_t keyGen = 0, keyLen = 0;
++    uint8_t key[32];
++    if (!itlRangingProbeKey(&keyGen, key, &keyLen)) {
++        itlProbe.tsRxDecryptFail++;
++        return;
++    }
++    uint8_t body[512];
++    size_t blen = 0;
++    const bool ok = itlRangingProbeCcmpDecrypt(cf, len, key, body, sizeof(body), &blen);
++    memset(key, 0, sizeof(key));
++    if (!ok) {
++        itlProbe.tsRxDecryptFail++;
++        memset(body, 0, sizeof(body));
++        return;
++    }
++    itlProbe.tsRxDecryptOk++;
++    if (blen >= 20 && body[0] == 9 && body[1] == 33) {
++        itlProbe.tsRxFtmOk++;
++        itlProbe.tsRxLastBodyLen = uint32_t(blen);
++        itlProbe.tsRxLastDlg = body[2];
++        itlProbe.tsRxLastFollow = body[3];
++        uint64_t tod = 0, toa = 0;
++        for (int i = 0; i < 6; ++i) {
++            tod |= uint64_t(body[4 + i]) << (8 * i);
++            toa |= uint64_t(body[10 + i]) << (8 * i);
++        }
++        itlProbe.tsRxLastTod = tod;
++        itlProbe.tsRxLastToa = toa;
++        itlProbe.tsRxLastTodErr = uint32_t(body[16]) | (uint32_t(body[17]) << 8);
++        itlProbe.tsRxLastToaErr = uint32_t(body[18]) | (uint32_t(body[19]) << 8);
++        if (blen == 121) {
++            static const char hexdig[] = "0123456789abcdef";
++            size_t n = blen - 20;
++            if (n > 100)
++                n = 100;
++            for (size_t i = 0; i < n; ++i) {
++                itlProbe.tsRxBodyHex[2 * i] = hexdig[(body[20 + i] >> 4) & 15];
++                itlProbe.tsRxBodyHex[2 * i + 1] = hexdig[body[20 + i] & 15];
++            }
++            itlProbe.tsRxBodyHex[2 * n] = 0;
++            if (blen >= 121 && body[35] == 0xdd && body[36] == 0x54 &&
++                body[37] == 0x00 && body[38] == 0x17 && body[39] == 0xf2 &&
++                body[40] == 0x0b && body[41] == 0x01 && body[42] == 0x07 &&
++                body[43] == 0x4d && itlProbe.blkSampleCount < 64) {
++                auto u16at = [&](size_t off) -> uint32_t {
++                    return uint32_t(body[off]) | (uint32_t(body[off + 1]) << 8);
++                };
++                auto u32at = [&](size_t off) -> uint32_t {
++                    return uint32_t(body[off]) | (uint32_t(body[off + 1]) << 8) |
++                        (uint32_t(body[off + 2]) << 16) | (uint32_t(body[off + 3]) << 24);
++                };
++                auto &b = itlProbe.blkSamples[itlProbe.blkSampleCount++];
++                b.b50 = u16at(50);
++                b.b52 = body[52];
++                b.b53 = u16at(53);
++                b.b55 = body[55];
++                b.b56 = u16at(56);
++                b.b58 = int32_t(int16_t(u16at(58)));
++                b.b60 = int32_t(int16_t(u16at(60)));
++                b.b62 = u16at(62);
++                b.b64 = body[64];
++                b.b65 = u32at(65);
++                b.b69 = u32at(69);
++                b.nz73 = 0;
++                for (size_t off = 73; off < blen; ++off)
++                    b.nz73 |= body[off];
++                b.toa = toa;
++                b.hus = hostUS;
++            }
++        }
++        itlProbe.dirty = true;
++    } else {
++        itlProbe.tsRxParseFail++;
++        itlProbe.dirty = true;
++    }
++    if (itlProbe.rxSampleCount < 128) {
++        auto &s = itlProbe.rxSamples[itlProbe.rxSampleCount++];
++        s.len = uint32_t(len);
++        s.bl = itlProbe.tsRxLastBodyLen;
++        s.dlg = itlProbe.tsRxLastDlg;
++        s.ful = itlProbe.tsRxLastFollow;
++        s.tod = itlProbe.tsRxLastTod;
++        s.toa = itlProbe.tsRxLastToa;
++        s.te = itlProbe.tsRxLastTodErr;
++        s.ae = itlProbe.tsRxLastToaErr;
++        s.gp2 = gp2;
++        s.tsf = tsf;
++        s.hus = hostUS;
++    }
++    memset(body, 0, sizeof(body));
++}
++
++void itlRangingProbeNoteTofRsp(const uint8_t *payload, size_t len)
++{
++    if (!itlRangingProbeMask())
++        return;
++    if (len < sizeof(struct ItlProbeTofRspPrefix))
++        return;
++    struct ItlProbeTofRspPrefix r;
++    memcpy(&r, payload, sizeof(r));
++    itlProbe.tofNotifCount++;
++    itlProbe.tofNotifLen = uint32_t(len);
++    itlProbe.tofLastRequestId = r.request_id;
++    itlProbe.tofLastNumAps = r.num_of_aps;
++    itlProbe.tofLastReport = r.last_report;
++    itlProbe.tofStatus = r.measure_status;
++    itlProbe.tofRtt = le32toh(r.rtt);
++    itlProbe.tofRttVar = le32toh(r.rtt_variance);
++    itlProbe.tofRttSpread = le32toh(r.rtt_spread);
++    itlProbe.tofRssi = r.rssi;
++    itlProbe.tofConfidence = 0;
++    itlProbe.dirty = true;
++    XYLog("ITLRangingProbe TOF rsp id=%u status=%u rtt=%u len=%zu\n",
++          unsigned(r.request_id), unsigned(r.measure_status), le32toh(r.rtt), len);
++}
++
++void itlRangingProbeNoteTimeMsmt(const uint8_t *payload, size_t len)
++{
++    if (!itlRangingProbeMask())
++        return;
++    if (len < sizeof(struct ItlProbeTimeMsmtNotify))
++        return;
++    struct ItlProbeTimeMsmtNotify n;
++    memcpy(&n, payload, sizeof(n));
++    itlProbe.tsNotifCount++;
++    itlProbe.tsLastLen = uint32_t(len);
++    itlProbe.tsLastKind = 1;
++    const uint32_t dlg = le32toh(n.dialog_token);
++    itlProbe.tsLastDialog = dlg;
++    if (dlg == 1)
++        itlProbe.tsNotifMask |= 1U << 5;
++    else if (dlg >= 0x71 && dlg < 0x71 + 32)
++        itlProbe.tsNotifMask |= 1U << (dlg - 0x71);
++    itlProbe.tsT1 = (uint64_t(le32toh(n.t1_hi)) << 32) | le32toh(n.t1_lo);
++    itlProbe.tsT4 = (uint64_t(le32toh(n.t4_hi)) << 32) | le32toh(n.t4_lo);
++    itlProbe.tsT2 = (uint64_t(le32toh(n.t2_hi)) << 32) | le32toh(n.t2_lo);
++    itlProbe.tsT3 = (uint64_t(le32toh(n.t3_hi)) << 32) | le32toh(n.t3_lo);
++    if (itlProbe.notifSampleCount < 64) {
++        auto &ns = itlProbe.notifSamples[itlProbe.notifSampleCount++];
++        ns.len = uint32_t(len);
++        ns.dlg = dlg;
++        ns.ful = le32toh(n.followup_dialog_token);
++        ns.t1 = itlProbe.tsT1;
++        ns.t4 = itlProbe.tsT4;
++        ns.t2 = itlProbe.tsT2;
++        ns.t3 = itlProbe.tsT3;
++        ns.t1err = le32toh(n.t1_max_err);
++        ns.t4err = le32toh(n.t4_max_err);
++        ns.t2err = le32toh(n.t2_max_err);
++        ns.t3err = le32toh(n.t3_max_err);
++        ns.hus = awdlUptimeUS();
++    }
++    itlProbe.dirty = true;
++    XYLog("ITLRangingProbe TS notify dlg=%u t1=%llu t4=%llu t2=%llu t3=%llu len=%zu\n",
++          le32toh(n.dialog_token),
++          (unsigned long long)itlProbe.tsT1, (unsigned long long)itlProbe.tsT4,
++          (unsigned long long)itlProbe.tsT2, (unsigned long long)itlProbe.tsT3, len);
++}
++
++void itlRangingProbeNoteTimeCfm(const uint8_t *payload, size_t len)
++{
++    if (!itlRangingProbeMask())
++        return;
++    if (len < sizeof(struct ItlProbeTimeMsmtCfmNotify))
++        return;
++    struct ItlProbeTimeMsmtCfmNotify n;
++    memcpy(&n, payload, sizeof(n));
++    itlProbe.tsCfmCount++;
++    itlProbe.tsLastLen = uint32_t(len);
++    itlProbe.tsLastKind = 2;
++    const uint32_t dlg = le32toh(n.dialog_token);
++    itlProbe.tsLastDialog = dlg;
++    if (dlg == 1)
++        itlProbe.tsCfmMask |= 1U << 5;
++    else if (dlg >= 0x71 && dlg < 0x71 + 32)
++        itlProbe.tsCfmMask |= 1U << (dlg - 0x71);
++    itlProbe.tsT1 = (uint64_t(le32toh(n.t1_hi)) << 32) | le32toh(n.t1_lo);
++    itlProbe.tsT4 = (uint64_t(le32toh(n.t4_hi)) << 32) | le32toh(n.t4_lo);
++    if (itlProbe.cfmSampleCount < 64) {
++        auto &c = itlProbe.cfmSamples[itlProbe.cfmSampleCount++];
++        c.t1 = itlProbe.tsT1;
++        c.t4 = itlProbe.tsT4;
++        c.t1err = le32toh(n.t1_max_err);
++        c.t4err = le32toh(n.t4_max_err);
++        c.dlg = dlg;
++        c.len = uint32_t(len);
++        c.sendUS = itlProbe.tsLastProtSendUS;
++        c.recvUS = awdlUptimeUS();
++    }
++    itlProbe.dirty = true;
++    XYLog("ITLRangingProbe TS confirm dlg=%u t1=%llu t4=%llu len=%zu\n",
++          le32toh(n.dialog_token),
++          (unsigned long long)itlProbe.tsT1, (unsigned long long)itlProbe.tsT4, len);
++}
++
++void ItlIwx::
++awdlRangingProbeStep(struct iwx_softc *sc)
++{
++    const uint32_t mask = itlRangingProbeMask();
++    if (!mask || awdlStopping)
++        return;
++    if (!getMainWorkLoop() || !getMainWorkLoop()->inGate())
++        return;
++    uint32_t gen = 0;
++    uint8_t peer[6] = {};
++    if (!itlRangingProbePeer(&gen, peer)) {
++        if (itlProbe.dirty)
++            itlRangingProbePublish();
++        return;
++    }
++    const bool ready = (sc->sc_ic.ic_state == IEEE80211_S_RUN) && awdlCoexAdded &&
++                       awdlCoexGeneration == sc->sc_generation && !awdlCoexTxHalted;
++    if (!ready) {
++        if (itlProbe.dirty)
++            itlRangingProbePublish();
++        return;
++    }
++    if ((mask & kItlRangingProbeTof) && itlProbe.tofGen != gen)
++        itlRangingProbeSendTof(this, sc, peer, gen);
++    if (mask & kItlRangingProbeTimeSync) {
++        if (itlProbe.tsGen != gen)
++            itlRangingProbeSendTsConfig(this, sc, peer, gen);
++        if (awdlCoexChannel != kAwdlSchedCh6Channel) {
++            if (itlProbe.dirty)
++                itlRangingProbePublish();
++            return;
++        }
++        const uint64_t nowUS = awdlUptimeUS();
++        if (!itlProbe.tsHoldUntilUS) {
++            itlProbe.tsHoldUntilUS = nowUS + 300000ULL;
++            itlProbe.dirty = true;
++        }
++        if (nowUS < itlProbe.tsHoldUntilUS) {
++            if (itlProbe.dirty)
++                itlRangingProbePublish();
++            return;
++        }
++        if (!itlProbe.tsNextTryUS || nowUS >= itlProbe.tsNextTryUS) {
++            bool sent = false;
++            bool protectedAttempted = false;
++            static const uint8_t kWatchAppleVendorIe[] = {
++                0xdd, 0x1f, 0x00, 0x17, 0xf2, 0x0b, 0x01,
++                0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x06, 0x10, 0x00, 0x00,
++                0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++                0x06, 0x06, 0x01, 0x00, 0x11, 0x01, 0x28, 0x00
++            };
++            static const uint8_t kWatchAppleVendorIeCompact[] = {
++                0xdd, 0x17, 0x00, 0x17, 0xf2, 0x0b, 0x01,
++                0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x06, 0x10, 0x00, 0x00,
++                0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
++            };
++            // CE payload as Watch's own request builder emits it with default
++            // fields: byte1 nibble=2, byte2=6, dword=0x341c0000 (bit18 set,
++            // max static bandwidth 13, bits19..23=3).
++            static const uint8_t kWatchCustomCe[] = {
++                0xce, 0x09, 0x00, 0xb2, 0x06, 0x00, 0x00, 0x1c, 0x34, 0x00, 0x00
++            };
++            uint32_t keyGen = 0, keyLen = 0;
++            uint8_t key[32];
++            if (itlRangingProbeKey(&keyGen, key, &keyLen)) {
++                if (itlProbe.tsKeyGen != keyGen)
++                    itlProbe.tsKeyGen = keyGen;
++                const bool keyInstalled = itlProbe.tsKeyInstallKeyGen == keyGen &&
++                    itlProbe.tsKeyInstallToken == awdlCoexToken &&
++                    itlProbe.tsKeyInstallScGen == sc->sc_generation;
++                if (!keyInstalled && awdlCoexTxStaAdded && awdlCoexQueue >= 0) {
++                    itlRangingProbeInstallKey(this, sc, key, keyGen);
++                }
++                const bool installedNow = itlProbe.tsKeyInstallKeyGen == keyGen &&
++                    itlProbe.tsKeyInstallToken == awdlCoexToken &&
++                    itlProbe.tsKeyInstallScGen == sc->sc_generation;
++                protectedAttempted = true;
++                if (installedNow && itlProbe.tsProtCompactGen != gen) {
++                    // Native Mac first request plaintext body = 39 bytes
++                    // (3 + CE 11 + compact vendor IE 25).
++                    uint8_t body[3 + sizeof(kWatchCustomCe) + sizeof(kWatchAppleVendorIeCompact)];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 9; body[1] = 32; body[2] = 0x01;
++                    memcpy(body + 3, kWatchCustomCe, sizeof(kWatchCustomCe));
++                    memcpy(body + 3 + sizeof(kWatchCustomCe), kWatchAppleVendorIeCompact,
++                           sizeof(kWatchAppleVendorIeCompact));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body), true)) {
++                        itlProbe.tsProtCompactGen = gen;
++                        itlProbe.tsProtMask |= 1U << 1;
++                        itlProbe.tsProtSentFrames++;
++                        sent = true; itlProbe.dirty = true;
++                    } else {
++                        itlProbe.tsProtSendFailures++; itlProbe.dirty = true;
++                    }
++                } else if (installedNow && itlProbe.tsFollowSent < 31 &&
++                           itlProbe.tsRxSeen >= 3U * (itlProbe.tsFollowSent + 1) &&
++                           nowUS >= itlProbe.tsRxLastUS + 1500ULL) {
++                    // Native Mac follow-up plaintext body = 28 bytes
++                    // (3 fixed + compact vendor IE 25, no CE).
++                    uint8_t body[3 + sizeof(kWatchAppleVendorIeCompact)];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 9; body[1] = 32; body[2] = 0x01;
++                    memcpy(body + 3, kWatchAppleVendorIeCompact,
++                           sizeof(kWatchAppleVendorIeCompact));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body), true)) {
++                        itlProbe.tsFollowSent++;
++                        itlProbe.tsProtMask |= 1U << 3;
++                        itlProbe.tsProtSentFrames++;
++                        sent = true; itlProbe.dirty = true;
++                    } else {
++                        itlProbe.tsFollowFail++;
++                        itlProbe.dirty = true;
++                    }
++                } else if (installedNow && itlProbe.tsCat4TestSent == 0 &&
++                           itlProbe.tsRxSeen >= 30) {
++                    // Diagnostic: protected public-action FTM Response (category 4,
++                    // action 33), which Watch role 0 ignores. Tests whether the
++                    // firmware time-sync classifier accepts a protected frame and
++                    // emits 0x68 for it.
++                    uint8_t body[20];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 4;
++                    body[1] = 33;
++                    body[2] = 0x56;
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body), true)) {
++                        itlProbe.tsCat4TestSent = 1;
++                        itlProbe.tsProtMask |= 1U << 2;
++                        itlProbe.tsProtSentFrames++;
++                        sent = true; itlProbe.dirty = true;
++                    }
++                }
++                memset(key, 0, sizeof(key));
++            }
++            if (!protectedAttempted && itlProbe.tsUnprotFullGen != gen) {
++                // Same corrected Watch-layout request without Protected bit:
++                // separates parser/TOF-state gating from CCMP/key gating.
++                uint8_t body[3 + sizeof(kWatchCustomCe) + sizeof(kWatchAppleVendorIe)];
++                memset(body, 0, sizeof(body));
++                body[0] = 9; body[1] = 32; body[2] = 0x01;
++                memcpy(body + 3, kWatchCustomCe, sizeof(kWatchCustomCe));
++                memcpy(body + 3 + sizeof(kWatchCustomCe), kWatchAppleVendorIe,
++                       sizeof(kWatchAppleVendorIe));
++                protectedAttempted = true;
++                if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body), false)) {
++                    itlProbe.tsUnprotFullGen = gen;
++                    itlProbe.tsProtMask |= 1U << 2;
++                    itlProbe.tsProtSentFrames++;
++                    sent = true; itlProbe.dirty = true;
++                } else {
++                    itlProbe.tsProtSendFailures++; itlProbe.dirty = true;
++                }
++            }
++            static const uint8_t kAppleIe[] = {
++                0xdd, 0x0b, 0x00, 0x17, 0xf2, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++            };
++            if (!protectedAttempted) {
++                if (itlProbe.tsFtmGen != gen) {
++                    uint8_t body[20];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 4;                   // public action
++                    body[1] = 33;                  // FTM response
++                    body[2] = 0x71;
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsFtmGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsTmGen != gen) {
++                    uint8_t body[16];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 11;                  // WNM (unprotected)
++                    body[1] = 1;                   // timing measurement response
++                    body[2] = 0x72;
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsTmGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsFtmReqGen != gen) {
++                    uint8_t body[8];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 4;                   // public action
++                    body[1] = 32;                  // FTM request
++                    body[2] = 0x73;
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsFtmReqGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsCat9RespGen != gen) {
++                    uint8_t body[33];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 9;                   // protected dual of public action
++                    body[1] = 33;                  // FTM response
++                    body[2] = 0x74;
++                    memcpy(body + 20, kAppleIe, sizeof(kAppleIe));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsCat9RespGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsCat9ReqGen != gen) {
++                    uint8_t body[21];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 9;                   // protected dual of public action
++                    body[1] = 32;                  // FTM request
++                    body[2] = 0x75;
++                    memcpy(body + 8, kAppleIe, sizeof(kAppleIe));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsCat9ReqGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsAppleRespGen != gen) {
++                    // Watch-shaped FTM frame: fixed body, custom IE 0xce (len 9),
++                    // then the Apple vendor IE (00:17:f2/0x0b) with nested TLVs.
++                    static const uint8_t kAppleVendorIe[] = {
++                        0xdd, 0x1f, 0x00, 0x17, 0xf2, 0x0b, 0x01,
++                        0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
++                        0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++                        0x06, 0x06, 0x01, 0x00, 0x11, 0x01, 0x28, 0x00
++                    };
++                    static const uint8_t kCustomCe[] = {
++                        0xce, 0x09, 0x00, 0xb1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++                    };
++                    // Response: 20-byte fixed body (dialog at +2), IE 0xce at +20,
++                    // vendor IE at +31 (frame offset 0x2c -> 0x37).
++                    uint8_t body[20 + sizeof(kCustomCe) + sizeof(kAppleVendorIe)];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 4;                   // public action (Watch checks action only)
++                    body[1] = 33;                  // FTM response
++                    body[2] = 0x01;                // dialog token expected by Watch
++                    memcpy(body + 20, kCustomCe, sizeof(kCustomCe));
++                    memcpy(body + 20 + sizeof(kCustomCe), kAppleVendorIe, sizeof(kAppleVendorIe));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsAppleRespGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                } else if (itlProbe.tsAppleReqGen != gen) {
++                    static const uint8_t kAppleVendorIeReq[] = {
++                        0xdd, 0x1f, 0x00, 0x17, 0xf2, 0x0b, 0x01,
++                        0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
++                        0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++                        0x06, 0x06, 0x01, 0x00, 0x11, 0x01, 0x28, 0x00
++                    };
++                    static const uint8_t kCustomCeReq[] = {
++                        0xce, 0x09, 0x00, 0xb1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++                    };
++                    // Request: 3-byte fixed body (dialog at +2), IE 0xce at +3,
++                    // vendor IE at +14 (frame offset 0x1b -> 0x26).
++                    uint8_t body[3 + sizeof(kCustomCeReq) + sizeof(kAppleVendorIeReq)];
++                    memset(body, 0, sizeof(body));
++                    body[0] = 4;                   // public action
++                    body[1] = 32;                  // FTM request
++                    body[2] = 0x01;                // dialog token
++                    memcpy(body + 3, kCustomCeReq, sizeof(kCustomCeReq));
++                    memcpy(body + 3 + sizeof(kCustomCeReq), kAppleVendorIeReq, sizeof(kAppleVendorIeReq));
++                    if (itlRangingProbeSendFrame(this, sc, peer, body, sizeof(body))) {
++                        itlProbe.tsAppleReqGen = gen;
++                        itlProbe.tsSentFrames++;
++                        sent = true;
++                        itlProbe.dirty = true;
++                    }
++                }
++            }
++            if (sent) {
++                itlProbe.tsNextTryUS = nowUS + 150000ULL;
++            } else if (itlProbe.tsFtmGen != gen || itlProbe.tsTmGen != gen || itlProbe.tsFtmReqGen != gen ||
++                       itlProbe.tsCat9RespGen != gen || itlProbe.tsCat9ReqGen != gen ||
++                       itlProbe.tsAppleRespGen != gen || itlProbe.tsAppleReqGen != gen ||
++                       (itlProbe.tsKeyGen && (itlProbe.tsProtGen != gen || itlProbe.tsProtCompactGen != gen)) ||
++                       itlProbe.tsUnprotFullGen != gen) {
++                itlProbe.tsSendFailures++;
++                itlProbe.tsNextTryUS = nowUS + 20000ULL;
++                itlProbe.dirty = true;
++            }
++        }
++    }
++    const uint64_t nowUS = awdlUptimeUS();
++    if (itlProbe.dirty || !itlProbe.lastPublishUS || nowUS - itlProbe.lastPublishUS >= 1000000ULL)
++        itlRangingProbePublish();
++}
++
+ void ItlIwx::
+ awdlCoexTxTask(void *arg)
+ {
+@@ -9514,6 +10859,7 @@ awdlCoexTxTask(void *arg)
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+         ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
++    that->awdlRangingProbeStep(sc);
+     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
+     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
+     // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
+@@ -12456,6 +13802,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
+             ++awdlCoexRxWhileFilterOff;
+         if ((awdlFrame || baToUs) && cf[0] == 0xd0) {
+             ++awdlCoexAwdlAction;
++            if (itlRangingProbeRxFrameMatch(cf, mbuf_len(m)))
++                itlRangingProbeNoteRxFrame(sc, cf, mbuf_len(m), device_timestamp,
++                                           rxi ? rxi->rxi_tstamp : 0, awdlUptimeUS());
+             if (awdlFrameDump) {
+                 uint8_t dumpCopy[ItlAWDL::kFrameDumpBytes];
+                 const size_t dumpLength = mbuf_len(m) < sizeof(dumpCopy) ? mbuf_len(m) : sizeof(dumpCopy);
+@@ -13631,14 +14980,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
+      * the TID supplied in QoS frame headers and this TID is implicitly
+      * verified as part of the CCMP nonce.
+      */
++    const bool probeRxFrame = itlRangingProbeRxFrameMatch(mtod(m, const uint8_t *), mbuf_len(m));
+     if ((mtod(m, const struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
++        !probeRxFrame &&
+         awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx, rxDescMask)) {
+         ++awdlCoexPromiscEarlyProtected;
+         mbuf_freem(m);
+         return;
+     }
+     const uint32_t diagNotCcm = ic->ic_stats.is_ccmp_hw_notccm, diagMic = ic->ic_stats.is_ccmp_hw_micfail;
+-    if (iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
++    if (!probeRxFrame && iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
+         if (itlRxDiag) {
+             const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
+                 ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
+@@ -15861,6 +17212,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+         }
+     } else if (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue) {
+         // The second context's frames: only valid AWDL action frames, in the gate, while it exists.
++        // The diagnostic ranging probes may send sentinel public-action frames here.
+         ItlAWDL::ActionFrame decoded;
+         if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
+             !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+@@ -15869,17 +17221,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+             (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
+                                                       !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
+                                                       !ItlAWDL::isDelbaFrame(mtod(m, const uint8_t *), mbuf_len(m))) :
+-             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid)) {
++             (!awdlRangingProbeSending &&
++              ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid))) {
+             mbuf_freem(m);
+             return EACCES;
+         }
+     } else if (awdlCh6TxQueue >= 0 && monitorQueue == awdlCh6TxQueue) {
+         // channel 6's frames: only a valid AWDL action frame, in the gate, while its station exists.
++        // The diagnostic ranging probes may send their sentinel public-action frames here.
+         ItlAWDL::ActionFrame decoded;
+         if (!awdlCh6TxSending || !awdlCh6TxStaAdded || awdlCh6TxGen != sc->sc_generation || !getMainWorkLoop()->inGate() ||
+             sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+             mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > 2304 ||
+-            ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid) {
++            (!awdlRangingProbeSending &&
++             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid)) {
+             mbuf_freem(m);
+             return EACCES;
+         }
+@@ -16053,6 +17408,13 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+ #endif
+     
+     if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
++        if (awdlRangingProbeSending && awdlRangingProbeProtected) {
++            // Probe-only: protected probe frames are either software-CCMP
++            // encrypted (ENCRYPT_DIS) or encrypted by firmware with the AUTH
++            // key prefix installed on IWX_MONITOR_STA_ID.
++            if (awdlRangingProbeSwEncrypt)
++                flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
++        } else {
+         k = ieee80211_get_txkey(ic, wh, ni);
+         if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
+             if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
+@@ -16064,6 +17426,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+             k->k_tsc++;
+             /* Hardware increments PN internally and adds IV. */
+         }
++        }
+     } else
+         flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
+     //    totlen = m->m_pkthdr.len;
+@@ -19778,6 +21141,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+         *width = IWX_PHY_VHT_CHANNEL_MODE20;
+         return 6;
+     }
++    if ((itlRangingProbeMask() & kItlRangingProbeTimeSync) && usable(6)) {
++        *width = IWX_PHY_VHT_CHANNEL_MODE20;
++        return 6;
++    }
++    // 2.4 GHz-dominant plan (#85): when macOS's AWDL plan puts a majority of its AWDL slots on one 2.4 GHz
++    // channel, the session's peer lives there — e.g. an Apple Watch, which announces only on ch6. The
++    // listener's home channel must be that channel. Otherwise the 5 GHz secondary-master follow below (and
++    // the 149 fallback) keep the listener off 2.4 GHz, a 2.4 GHz-only peer is never heard, and the session
++    // times out. macOS fills the plan (AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE) with the peer's channel, so a
++    // 2.4-heavy plan is the signal; the over-the-air peer sequence cannot be used here, because a listener
++    // that is not yet on the peer's band never hears it. Mirrors the -itlawdlsameband early return above:
++    // 20 MHz, set directly (tryChannel/awdlCoexWidthFor are 5 GHz width logic and reject 2.4 GHz).
++    {
++        uint8_t plan[16];
++        const uint32_t before = itlAWDLPlanVersion;
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        if (before && !(before & 1) && before == itlAWDLPlanVersion) {
++            unsigned awdlSlots = 0, bestCount = 0, bestCh = 0;
++            for (unsigned n = 0; n < 16; ++n) {
++                if ((n & 7) >= 6)
++                    continue;                       // slots 6, 7, 14, 15 are the phone's Wi-Fi, not AWDL
++                ++awdlSlots;
++                const unsigned c = plan[n];
++                if (c < 1 || c > 14)
++                    continue;                       // not 2.4 GHz
++                unsigned count = 0;
++                for (unsigned m = 0; m < 16; ++m)
++                    count += (m & 7) < 6 && plan[m] == c;
++                if (count > bestCount) {
++                    bestCount = count;
++                    bestCh = c;
++                }
++            }
++            // One 2.4 GHz channel must hold a strict majority of the AWDL slots, and be usable.
++            if (bestCh && awdlSlots && bestCount * 2 > awdlSlots && usable(bestCh)) {
++                *width = IWX_PHY_VHT_CHANNEL_MODE20;
++                return int(bestCh);
++            }
++        }
++    }
+     uint8_t overlap = 0;
+     auto tryChannel = [&](unsigned c, bool allow20, uint8_t *w) -> bool {
+         return awdlCoexWidthFor(sc, c, allow20, w, &overlap);
+@@ -24973,6 +26378,13 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC):
+             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC):
+             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_CMD):
++            case IWX_WIDE_ID(0x08, 0):
++            case IWX_WIDE_ID(0x08, 1):
++            case IWX_WIDE_ID(0x08, 2):
++            case IWX_WIDE_ID(0x08, 3):
++            case IWX_WIDE_ID(0x08, 4):
++            case IWX_WIDE_ID(0x08, 5):
++            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 4):
+             case IWX_REPLY_BEACON_FILTERING_CMD:
+             case IWX_MAC_PM_POWER_TABLE:
+             case IWX_TIME_QUOTA_CMD:
+@@ -25091,6 +26503,27 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+                 break;
+             }
+                 
++            case IWX_WIDE_ID(IWX_LEGACY_GROUP, 0x67): {
++                const size_t plen = iwx_rx_packet_payload_len(pkt);
++                if (plen >= sizeof(struct ItlProbeTimeMsmtNotify))
++                    itlRangingProbeNoteTimeMsmt(pkt->data, plen);
++                break;
++            }
++
++            case IWX_WIDE_ID(IWX_LEGACY_GROUP, 0x68): {
++                const size_t plen = iwx_rx_packet_payload_len(pkt);
++                if (plen >= sizeof(struct ItlProbeTimeMsmtCfmNotify))
++                    itlRangingProbeNoteTimeCfm(pkt->data, plen);
++                break;
++            }
++
++            case IWX_WIDE_ID(0x08, 0xff): {
++                const size_t plen = iwx_rx_packet_payload_len(pkt);
++                if (plen >= sizeof(struct ItlProbeTofRspPrefix))
++                    itlRangingProbeNoteTofRsp(pkt->data, plen);
++                break;
++            }
++
+             case IWX_REPLY_ERROR: {
+                 struct iwx_error_resp *resp;
+                 if (!IWX_NOTIF_FITS(pkt, struct iwx_error_resp))
+diff --git a/itlwm/hal_iwx/ItlIwx.hpp b/itlwm/hal_iwx/ItlIwx.hpp
+index 022b52f..e4ec4a5 100644
+--- a/itlwm/hal_iwx/ItlIwx.hpp
++++ b/itlwm/hal_iwx/ItlIwx.hpp
+@@ -512,6 +512,7 @@ public:
+     void   awdlCoexPeerPauseStep(struct iwx_softc *, ItlAWDL::PeerSlot &);
+     bool   awdlCoexSendMgmt(struct iwx_softc *, const uint8_t *, size_t, uint8_t kind, bool visit = false);
+     void   awdlSchedSecondMgmtStep(struct iwx_softc *);
++    void   awdlRangingProbeStep(struct iwx_softc *);
+     int    iwx_auth(struct iwx_softc *);
+     int    iwx_deauth(struct iwx_softc *);
+     int    iwx_run(struct iwx_softc *);

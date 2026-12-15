@@ -1,0 +1,27 @@
+diff --git a/tools/build.py b/tools/build.py
+index c26a093..fe84a77 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -34,8 +34,11 @@ def sources():
+     return [R/n for n in names]
+ def main():
+     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
+-    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
+-    out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
++    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe')
++    a=a.parse_args();T=TARGETS[a.target]
++    marker=T['marker']
++    out=a.out
++    obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
+     fw=R/'include/FwBinary.cpp'
+     if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
+     sdk=R/'MacKernelSDK'
+@@ -54,7 +57,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
+ ''')
+     base=['xcrun','clang','-arch','x86_64','-O1','-g0','-mmacosx-version-min=10.15','-mkernel','-nostdinc','-fno-builtin','-fno-common','-DKERNEL','-DKERNEL_PRIVATE','-DDRIVER_PRIVATE','-DAPPLE','-DNeXT',
+       '-D__IO80211_TARGET='+T['io80211'],*(['-DAIRPORT_WCL','-DAIRPORT_VTD'] if T.get('wcl',True) else []),'-DAIRPORT','-D__PRIVATE_SPI__','-DIO80211FAMILY_V2','-DIEEE80211_STA_ONLY','-DITLWM_VERSION="2.4.1"','-DGIT_COMMIT="_forbidden"',
+-      '-DITL_FORBIDDEN_BUILD="'+T['marker']+'"','-ftrivial-auto-var-init=zero','-fstack-protector-strong','-w','-include',str(R/'itlwm/PrivateSPI.pch'),'-I'+str(sdk/'Headers')]
++      '-DITL_FORBIDDEN_BUILD="'+marker+'"','-ftrivial-auto-var-init=zero','-fstack-protector-strong','-w','-include',str(R/'itlwm/PrivateSPI.pch'),'-I'+str(sdk/'Headers')]
+     for d in ('itl80211/openbsd','itl80211','include'):base+=['-isystem',str(R/d)]
+     for d in dirs:base+=['-iquote',str(d)]
+     def compile(src):
