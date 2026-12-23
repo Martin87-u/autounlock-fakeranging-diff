@@ -708,7 +708,8 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - SHA-256 fingerprints of the 32-byte AUTH key material are checked against a
   256-entry history; reusing any seen key (including non-adjacent reuse) fails
   closed.
-- The history is loaded at init from a root-only file
+- The history is loaded at init (and retried on first authentication if the
+  filesystem was not ready) from a root-only file
   (`/private/var/db/com.retropineaple.ForbiddenItlwm.autounlock.keyfp`, mode
   `0600`, magic/version `ITLAKFP1`). Only domain-separated SHA-256
   fingerprints are stored; raw keys and peer identifiers are never persisted.
@@ -920,7 +921,7 @@ described above (kext SHA-256
 staged fidelity additions described in this document (SNR metadata, firmware TX
 CCMP, bounded round retries, Watch timing check and persistent fingerprint
 store) compile cleanly in the same per-file patch series as kext SHA-256
-`6ba05b85af91c597b6000909bfa03caa90a46190703417036dcbc551f49696e6`; target
+`2d66a91f01c9c0cfd1402c34c98f7a1ee870ad67aea695dba7d4edcc08bb65e4`; target
 hardware validation of those latest additions is still pending.
 
 ## Non-claims
