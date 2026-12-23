@@ -1,5 +1,5 @@
 diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
-index 778501f..6644d40 100644
+index 778501f..8c82efe 100644
 --- a/ForbiddenItlwm/AirportItlwmV2.cpp
 +++ b/ForbiddenItlwm/AirportItlwmV2.cpp
 @@ -13,6 +13,8 @@
@@ -19,7 +19,7 @@ index 778501f..6644d40 100644
  #include <net80211/ieee80211_priv.h>
  #include <net80211/ieee80211_var.h>
  
-@@ -353,6 +356,742 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
+@@ -353,6 +356,756 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
  IO80211WorkQueue *_fWorkloop;
  IOCommandGate *_fCommandGate;
  
@@ -129,8 +129,11 @@ index 778501f..6644d40 100644
 +        return;
 +    char peer[10] = "--";
 +    char snapshot[200];
++    char detail[240] = "none";
 +    char last[sizeof(sLast)];
 +    IOService *owner = nullptr;
++    struct ItlHybridRangingResult res;
++    memset(&res, 0, sizeof(res));
 +    IOLockLock(lock);
 +    if (!sRequested || !sOwner) {
 +        IOLockUnlock(lock);
@@ -138,6 +141,16 @@ index 778501f..6644d40 100644
 +    }
 +    if (sPeerSeen)
 +        peerSuffix(sPeerMac, peer);
++    if (sSessionId && itlHybridRangingPoll(sSessionId, &res) == 1) {
++        snprintf(detail, sizeof(detail),
++                 "st=%u reason=%u frames=%u samples=%u rounds=%u bursts=%u bf=%u retries=%u txv=%u key=%u tslot=%u tmark=%u twatch=%u thost=%u",
++                 unsigned(res.state), unsigned(res.reason), unsigned(res.frameCount),
++                 unsigned(res.sampleCount), unsigned(res.roundsSent), unsigned(res.burstsDone),
++                 unsigned(res.burstFrames), unsigned(res.roundRetries),
++                 unsigned(res.txValid), unsigned(res.keyInstalled),
++                 unsigned(res.timingSlot), unsigned(res.timingMarker),
++                 unsigned(res.timingWatchUS), unsigned(res.timingHostUS));
++    }
 +    snprintf(snapshot, sizeof(snapshot),
 +             "active=%d enableValue=%u authRole=%u authKeyLen=%u minRssi=%d lastRssi=%d peer %s",
 +             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen),
@@ -149,6 +162,7 @@ index 778501f..6644d40 100644
 +    IOLockUnlock(lock);
 +    owner->setProperty("ItlwmRanging", snapshot);
 +    owner->setProperty("ItlwmRangingLast", last);
++    owner->setProperty("ItlwmRangingState", detail);
 +    owner->release();
 +}
 +
@@ -762,7 +776,7 @@ index 778501f..6644d40 100644
  #if defined(ITL_AWDL_NATIVE)
  IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
  {
-@@ -668,6 +1407,14 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
+@@ -668,6 +1421,14 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
  }
  #endif
  
@@ -777,7 +791,7 @@ index 778501f..6644d40 100644
  IOReturn ItlAWDLInterface::getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
  {
      if (!nativeState.accept)
-@@ -3109,6 +3856,7 @@ void AirportItlwm::releaseAll()
+@@ -3109,6 +3870,7 @@ void AirportItlwm::releaseAll()
  {
      // First, while the command gate the power calls use still exists.
      unregistPM();
@@ -785,7 +799,7 @@ index 778501f..6644d40 100644
      // The watchdog uses the HAL and the gate, both released below.
      // Stop the watchdog first so watchdogAction cannot recreate itlUmiStatusTimer or itlPeerCacheTimer
      // while they are being torn down below.
-@@ -3631,6 +4379,7 @@ bool AirportItlwm::init(OSDictionary *properties)
+@@ -3631,6 +4393,7 @@ bool AirportItlwm::init(OSDictionary *properties)
      awdlManagementInputEnabled = false;
      awdlManagementActive = 0;
      setProperty("ItlwmAWDLInterfaceBuild", ITL_FORBIDDEN_BUILD);
@@ -793,7 +807,7 @@ index 778501f..6644d40 100644
      setProperty("ItlwmAWDLInterfaceTestEnabled", awdlInterfaceTest ? kOSBooleanTrue : kOSBooleanFalse);
      OSNumber *requests = OSNumber::withNumber(static_cast<UInt64>(0), 64);
      if (requests) {
-@@ -4144,6 +4893,7 @@ void AirportItlwm::free()
+@@ -4144,6 +4907,7 @@ void AirportItlwm::free()
          IOFree(btcProfile, sizeof(struct apple80211_btc_profiles_data));
          btcProfile = NULL;
      }
@@ -801,7 +815,7 @@ index 778501f..6644d40 100644
      super::free();
  }
  
-@@ -4664,7 +5414,7 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4664,7 +5428,7 @@ getCARD_CAPABILITIES(OSObject *object,
      // Tahoe wifip2pd checks raw capability byte 4, bit 0 before requesting
      // an AWDL interface (25G241, 0x1000483b5). Expose it only for bring-up.
      if (awdlInterfaceTest) {
@@ -810,7 +824,7 @@ index 778501f..6644d40 100644
          // Native configureValidAWDLChannels tests capability byte 3 bit 5
          // (25G241, 0xffffff80021cab1e). Report physical supported bands from
          // the HAL channel table; this does not promise concurrent operation
-@@ -4680,6 +5430,13 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4680,6 +5444,13 @@ getCARD_CAPABILITIES(OSObject *object,
          if (band2 && band5)
              cd->capabilities[3] |= 0x20;
      }
@@ -824,7 +838,7 @@ index 778501f..6644d40 100644
      cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
          (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
          (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
-@@ -4705,7 +5462,7 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4705,7 +5476,7 @@ getCARD_CAPABILITIES(OSObject *object,
      *(uint16_t *)&cd->capabilities[8] = 0x201;
  
      if (awdlInterfaceTest) {
@@ -833,7 +847,7 @@ index 778501f..6644d40 100644
      }
  //
  //    cd->capabilities[2] |= 0x10;
-@@ -4912,6 +5669,10 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
+@@ -4912,6 +5683,10 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
      if (!ml_at_interrupt_context())
          XYLog("%s cmd: %s b1: %d b2: %d\n", __FUNCTION__, convertApple80211IOCTLToString((unsigned int)cmd), b1, b2);
  #ifdef AIRPORT_WCL
