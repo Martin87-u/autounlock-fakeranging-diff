@@ -1,5 +1,5 @@
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index ef99d10..0accff2 100644
+index ef99d10..34ab56c 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -110,9 +110,11 @@
@@ -55,7 +55,7 @@ index ef99d10..0accff2 100644
          quiesce(nullptr, this, device, nullptr, nullptr);
      }
      struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
-@@ -10146,13 +10152,751 @@ awdlCoexTxTimeout(void *arg)
+@@ -10146,13 +10152,809 @@ awdlCoexTxTimeout(void *arg)
          task_add(systq, &awdlCoexTxTaskEntry);
  }
  
@@ -72,14 +72,22 @@ index ef99d10..0accff2 100644
 +    kItlHybridReasonNone = 0,
 +    kItlHybridReasonPrepared = 1,
 +    kItlHybridReasonCancelled = 2,
++    kItlHybridReasonTiming = 3,
 +};
 +
 +// Calibrated from the proven protected exchange (request->first Watch response
-+// ~7.5-9 ms, intra-burst spacing ~7-8 ms). Generous upper bounds for AWDL
++// ~7.5-9 ms, intra-burst spacing ~7-9 ms). Generous upper bounds for AWDL
 +// scheduling jitter; defense-in-depth against slow/queued relays only, not a
 +// proximity proof.
 +static constexpr uint64_t kItlHybridMaxRequestToFirstUS = 150000ULL;
 +static constexpr uint64_t kItlHybridMaxBurstGapUS = 100000ULL;
++// Allowed mismatch between host-measured request->response time and the
++// Watch-reported request-arrival->response-build elapsed time in TLV7. The
++// field is u16 microseconds (truncated), authenticated by CCMP, and observed
++// to be within a few ms of the host measurement in normal exchanges. Tune this
++// constant if AWDL scheduling on a target requires a wider failure margin;
++// anomalous or missing Watch timing fields fail the exchange closed.
++static constexpr uint64_t kItlHybridWatchTimingToleranceUS = 100000ULL;
 +
 +struct ItlHybridCmd {
 +    uint32_t sessionId;
@@ -616,6 +624,51 @@ index ef99d10..0accff2 100644
 +    return true;
 +}
 +
++static bool itlHybridWatchElapsedUS(const uint8_t *body, size_t blen, uint32_t *elapsedUS)
++{
++    if (!body || !elapsedUS || blen < 73)
++        return false;
++    // Second/Third responses carry the Apple vendor IE at body[35..120], with
++    // nested TLV7 at body[42..120] and the 23-byte timing metadata block at
++    // body[50..72]; offset 6 of that block is the u16 microsecond elapsed time
++    // from request arrival to response build (body[56..57]).
++    static const uint8_t kTimingIeMarker[] = {
++        0xdd, 0x54, 0x00, 0x17, 0xf2, 0x0b, 0x01, 0x07, 0x4d
++    };
++    if (memcmp(body + 35, kTimingIeMarker, sizeof(kTimingIeMarker)) != 0)
++        return false;
++    const uint32_t value = uint32_t(body[56]) | (uint32_t(body[57]) << 8);
++    if (value == 0)
++        return false;
++    *elapsedUS = value;
++    return true;
++}
++
++static bool itlHybridTimingConsistent(const uint8_t *body, size_t blen, uint32_t slot,
++                                      uint64_t rxUS)
++{
++    if (slot == 0)
++        return true;    // FirstFTM has no TLV7 timing block.
++    uint32_t watchElapsedUS = 0;
++    if (!itlHybridWatchElapsedUS(body, blen, &watchElapsedUS))
++        return false;
++    if (!itlHybrid.requestTxValid || rxUS < itlHybrid.requestTxUS)
++        return false;
++    const uint64_t hostElapsedUS = rxUS - itlHybrid.requestTxUS;
++    const uint64_t diff = hostElapsedUS >= watchElapsedUS
++        ? hostElapsedUS - watchElapsedUS
++        : uint64_t(watchElapsedUS) - hostElapsedUS;
++    return diff <= kItlHybridWatchTimingToleranceUS;
++}
++
++static void itlHybridFail(uint32_t reason)
++{
++    itlHybrid.state = kItlHybridRangingFailed;
++    itlHybrid.reason = reason;
++    itlHybrid.requestTxValid = false;
++    itlHybridPublish();
++}
++
 +static void itlHybridNoteRxFrame(struct iwx_softc *sc, const uint8_t *cf, size_t len,
 +                                 uint32_t channel, int32_t rssiNorm)
 +{
@@ -678,6 +731,11 @@ index ef99d10..0accff2 100644
 +            itlHybridWipe(body, sizeof(body));
 +            return;
 +        }
++    }
++    if (!itlHybridTimingConsistent(body, blen, slot, rxUS)) {
++        itlHybridFail(kItlHybridReasonTiming);
++        itlHybridWipe(body, sizeof(body));
++        return;
 +    }
 +    itlHybrid.dialogValid = true;
 +    itlHybrid.lastDialog = dialog;
@@ -809,7 +867,7 @@ index ef99d10..0accff2 100644
      if (!that->getMainWorkLoop() || !that->getMainCommandGate()) {
          // Too early in startup: try again later.
          timeout_add_msec(&awdlCoexTxTimer, kAwdlCoexTxPeriodMS);
-@@ -10166,13 +10910,16 @@ awdlCoexTxTask(void *arg)
+@@ -10166,13 +10968,16 @@ awdlCoexTxTask(void *arg)
              }, arg);
          return;
      }
@@ -827,7 +885,7 @@ index ef99d10..0accff2 100644
      // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
      // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
      // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
-@@ -13182,6 +13929,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
+@@ -13182,6 +13987,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                      break;
                  }
              }
@@ -837,7 +895,7 @@ index ef99d10..0accff2 100644
              if (awdlFrameDump) {
                  uint8_t dumpCopy[ItlAWDL::kFrameDumpBytes];
                  const size_t dumpLength = mbuf_len(m) < sizeof(dumpCopy) ? mbuf_len(m) : sizeof(dumpCopy);
-@@ -14360,14 +15110,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
+@@ -14360,14 +15168,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
       * the TID supplied in QoS frame headers and this TID is implicitly
       * verified as part of the CCMP nonce.
       */
@@ -855,7 +913,7 @@ index ef99d10..0accff2 100644
          if (itlRxDiag) {
              const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
                  ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
-@@ -17174,6 +17926,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17174,6 +17984,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
          }
      } else if (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue) {
          // The second context's frames: only valid AWDL action frames, in the gate, while it exists.
@@ -863,7 +921,7 @@ index ef99d10..0accff2 100644
          ItlAWDL::ActionFrame decoded;
          if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
              !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
-@@ -17182,17 +17935,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17182,17 +17993,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
              (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
                                                        !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
                                                        !ItlAWDL::isDelbaFrame(mtod(m, const uint8_t *), mbuf_len(m))) :
@@ -886,7 +944,7 @@ index ef99d10..0accff2 100644
              mbuf_freem(m);
              return EACCES;
          }
-@@ -17369,6 +18125,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17369,6 +18183,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
  #endif
      
      if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
@@ -899,7 +957,7 @@ index ef99d10..0accff2 100644
          k = ieee80211_get_txkey(ic, wh, ni);
          if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
              if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
-@@ -17380,6 +18142,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17380,6 +18200,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
              k->k_tsc++;
              /* Hardware increments PN internally and adds IV. */
          }
@@ -907,7 +965,7 @@ index ef99d10..0accff2 100644
      } else
          flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
      //    totlen = m->m_pkthdr.len;
-@@ -21275,6 +22038,18 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
+@@ -21275,6 +22096,18 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
      }
  }
  
@@ -926,7 +984,7 @@ index ef99d10..0accff2 100644
  static int
  awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
  {
-@@ -21296,6 +22071,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+@@ -21296,6 +22129,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
          *width = IWX_PHY_VHT_CHANNEL_MODE20;
          return 6;
      }
