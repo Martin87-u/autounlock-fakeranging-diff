@@ -634,11 +634,12 @@ replacement for native secure Time-of-Flight ranging.
   staged metadata/firmware-TX/retry/timing-check additions were subsequently
   hardware-tested end-to-end (12 authenticated frames, 4 samples, minimum
   burst RSSI `-34 dBm`) and unlocked.
-- Final 2026-12-23 cleanup/hardening validation: firmware/hardware CCMP RX
-  validated (`hw=12 sw=0`), cleaned patch build completed the exchange and
-  unlocked with minimum authenticated burst RSSI `-33 dBm`; final source kext
-  SHA-256
-  `35370b8f6254d4be2bba3dd6296a585fc01c61fbd2990cb1cc864a89782ea26e`.
+- Final 2026-12-23 hardware validation after the second hardening pass
+  (MFP-only key install, reserved RX station slot, tracked teardown/cleanup,
+  key-residency reduction, serialized RX/workloop state, structural response
+  parsing): the cleaned build completed the exchange and unlocked. Final
+  source kext SHA-256
+  `8f30300d8671072d2e0e7f51de80d4522e453586ef054d9fa9e61bd81f521d97`.
 - Security posture remains experimental and opt-in: this is authenticated-RSSI
   completion, not native secure ToF/distance verification; local relay or RF
   amplification can still defeat it, and no persistent cross-boot key-reuse
@@ -732,7 +733,17 @@ A channel-6 capture of a successful hardened exchange confirmed:
   storage is not included in this patch set; an attempted file-backed store
   was removed before adoption to avoid adding a boot-time VFS dependency.
 - Raw previous keys are not retained; fingerprints are never logged or
-  published.
+  published. The ForbiddenItlwm duplicate check stores only the SHA-256
+  fingerprint, not the 32-byte AUTH key or its 16-byte CCMP prefix.
+- The hybrid engine wipes its raw key copy immediately after installing both
+  firmware key slots. Teardown invalidates slots using a zeroed key buffer and
+  station IDs, so the raw key is not kept for session cleanup.
+- Key-slot and temporary-station teardown is tracked: failed teardown remains
+  pending, is retried with bounded backoff, and blocks new hybrid sessions
+  until it succeeds or the firmware generation changes. A firmware restart
+  mid-session aborts the session and discards old firmware state cleanly.
+- Key installation requires the MFP key flag for both the TX listener slot and
+  the temporary RX peer slot; there is no non-MFP fallback.
 - TX CCMP PN/sequence starts from a cryptographic random 47-bit value with
   headroom for the exchange and overflow/zero guards.
 - Key material is never logged or published in diagnostics.
@@ -752,9 +763,10 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - Only firmware-decrypted responses are accepted. There is no driver-side
   CCMP decrypt fallback. If no free peer station slot or RX key slot is
   available, the session fails closed.
-- Driver-side key material remains only for key-slot setup/cleanup and
-  key-fingerprint history; CCMP decryption/authentication is no longer done in
-  the driver.
+- Driver-side key material is limited to the brief AUTH-to-firmware install
+  path (plus key-fingerprint history); the raw key is wiped after key-slot
+  installation and is not retained for cleanup. CCMP decryption/authentication
+  is no longer done in the driver.
 
 ### Result metadata and gating
 
@@ -779,7 +791,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Aspect | Native secure ranging | This hybrid path |
 |---|---|---|
 | Protected exchange | Protected Apple ranging exchange | Same protected request/response exchange and CCMP key material |
-| Protected-frame crypto | Hardware/firmware CCMP on both directions | Firmware TX CCMP with seeded sequence; software RX CCMP decrypt/MIC on the listener |
+| Protected-frame crypto | Hardware/firmware CCMP on both directions | Firmware TX CCMP with a CSPRNG-seeded sequence; firmware RX CCMP/MIC via the reserved temporary Watch peer station |
 | Distance measurement | Trusted fine RX timing / ToF measurement | No trusted fine RX timing for protected category-9 responses; timing remains synthetic |
 | RTT/distance fields | Real measured values | `RTT=0`, `distance=0` |
 | Result metadata | Full native RSSI/SNR/BER/PHY/timing fields | Authenticated RSSI/channel, hardware-derived SNR when available, zeros for unavailable fields |
@@ -883,14 +895,22 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   timing fields zero rather than fabricating them.
 - Tighten exchange pacing, bounded retries, partial-burst failure and timing
   checks (implemented; round timeout/tolerance constants remain tunable).
+- Structurally parse and bounds-check every response layout and its nested
+  IE/TLV chain, rejecting unexpected lengths, tags, offsets or trailing bytes
+  (implemented; unknown layouts fail closed).
+- Serialize all hybrid state transitions in the gated workloop; the RX task
+  only snapshots a published filter and enqueues candidate frames for the
+  workloop to validate (implemented).
+- Track and retry teardown failures, require MFP-only key installation, reserve
+  the temporary RX station slot, and avoid retaining raw keys in RAM
+  (implemented and hardware-validated).
 - Use firmware/hardware CCMP for protected request TX and protected response
-  RX using a temporary Watch peer firmware station, with no driver-side CCMP
-  decrypt fallback (implemented and hardware-validated); this improves
-  key-handling surface and fidelity but provides no fine timing.
-- Remaining protocol-compatible work is mainly calibration/robustness: reserve
-  the temporary RX station slot explicitly for production, calibrate SNR
-  validity and timing constants across AWDL scheduling states, and stress-test
-  peer-slot exhaustion and firmware-restart cleanup.
+  RX using a reserved temporary Watch peer firmware station, with no
+  driver-side CCMP decrypt fallback (implemented and hardware-validated); this
+  improves key-handling surface and fidelity but provides no fine timing.
+- Remaining protocol-compatible work is mainly calibration/robustness: calibrate
+  SNR validity and timing constants across AWDL scheduling states, and
+  stress-test peer-slot exhaustion and firmware-restart cleanup.
 - Cross-boot fingerprint persistence could reduce the reboot-replay residual,
   but is not included here because a boot-time/kext storage dependency was not
   acceptable; any future attempt needs a safer non-boot-blocking design and
@@ -916,7 +936,7 @@ trusted fine RX timestamp for protected category-9 Watch responses.
 
 ## Patch layout and verification
 
-The hardened change is provided as seven per-file patches for the current
+The hardened change is provided as eight per-file patches for the current
 upstream base (`v0.8.0-alpha.1`):
 
 1. `01-auto-unlock-ranging-header.patch`
@@ -926,6 +946,7 @@ upstream base (`v0.8.0-alpha.1`):
 5. `05-airportawdl-coex-protection.patch`
 6. `06-autounlock-ranging-hooks.patch`
 7. `07-iwx-ranging-exchange.patch`
+8. `08-awdl-peer-slot-reservation.patch`
 
 The patch series applies cleanly in order to a clean tree. The hardened build
 that was previously deployed and hardware-validated completed the Watch unlock
@@ -937,15 +958,15 @@ hardware-validated end-to-end on the same Intel test machine (4 rounds, 12
 authenticated frames, 4 samples, minimum burst RSSI `-34 dBm`, unlock
 succeeded). The clean patch-series build after removing temporary diagnostic
 body capture is kext SHA-256
-`35370b8f6254d4be2bba3dd6296a585fc01c61fbd2990cb1cc864a89782ea26e` (cleanup
-pass plus firmware/hardware RX CCMP via temporary Watch peer station, no
-driver-side CCMP decrypt fallback). Hardware RX CCMP was validated on the
-equivalent clean build before explanatory comments were added: all 12
-responses were firmware-decrypted with no software fallback, and unlock
-succeeded with authenticated minimum burst RSSI `-33 dBm`. The cleanup pass
-also removed debug diagnostics, dead software-TX/RX crypto paths, strict
-ThirdFTM marker offset, bounded failed-retry accounting, and 50 ms timing
-tolerance.
+`8f30300d8671072d2e0e7f51de80d4522e453586ef054d9fa9e61bd81f521d97` (second
+hardening pass). Hardware validation after the first cleanup pass reported all
+12 responses firmware-decrypted with no software fallback and unlock with
+minimum authenticated burst RSSI `-33 dBm`; after the second hardening pass
+(MFP-only install, reserved RX slot, tracked teardown, raw-key wipe,
+serialized RX queue, structural parsing) the clean build again unlocked
+successfully. The cleanup passes also removed debug diagnostics, dead
+software-TX/RX crypto paths, strict ThirdFTM marker offset, bounded
+failed-retry accounting, and 50 ms timing tolerance.
 
 ## Non-claims
 
