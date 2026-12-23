@@ -615,13 +615,23 @@ replacement for native secure Time-of-Flight ranging.
 - Completion is gated on authenticated Watch responses and their hardware RX
   RSSI (default `-68 dBm`, configurable with `itlrange_min_rssi`; `-120`
   deliberately disables the gate and is unsafe).
+- Result samples carry authenticated hardware RX RSSI/channel and a
+  hardware-derived SNR estimate when the driver's hardware noise floor is
+  valid; unsupported native fields stay zero.
 - RTT and distance remain synthetic zero. This is not equivalent to native
   secure ToF ranging.
+- Protected request TX uses the firmware CCMP key slot with a CSPRNG-seeded
+  transmit sequence; response authentication/decryption remains software
+  CCMP because the listener has no peer RX protection session.
+- Key-fingerprint history is enforced per boot and persisted best-effort
+  across boots in a root-only fingerprint file.
 - On failure it stays fail-closed: no valid event-85 result is posted when the
   authenticated exchange or the gate fails, and there is no automatic
   distance-0 fallback.
 - On one Intel test machine the hardened path completed the protected exchange
-  end-to-end and unlocked with `errorCode: 0` and `withinRange: true`.
+  end-to-end and unlocked with `errorCode: 0` and `withinRange: true`. The
+  staged metadata/firmware-TX/persistent-store/retry additions below are
+  locally built and still require target validation.
 
 ## Protected exchange
 
@@ -665,6 +675,10 @@ A channel-6 capture of a successful hardened exchange confirmed:
   request round is outstanding.
 - Every accepted response must be on the expected channel and have valid RX
   RSSI metadata.
+- Each request round waits up to 60 ms for the first response and is retried
+  at most twice (`kItlHybridRoundTimeoutUS`, `kItlHybridMaxRoundRetries`).
+  Partial bursts and exhausted retries fail closed; round pacing follows the
+  observed ~30 ms request interval.
 - Four complete authenticated bursts are required; missing/extra/malformed
   frames fail closed.
 
@@ -672,6 +686,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 
 - Request-to-first-response bound: 150 ms.
 - Intra-burst frame-gap bound: 100 ms.
+- A partial burst with no next frame within the intra-burst bound fails closed.
 - For Second/Third responses, the Watch-reported elapsed time from request
   arrival to response build (in the protected TLV7 timing block) is compared
   with the host-measured request-to-response elapsed time.
@@ -690,22 +705,54 @@ A channel-6 capture of a successful hardened exchange confirmed:
   detach.
 - Volatile wiping of key material, key-install commands, command handoff
   structures and CCMP/AES temporary buffers.
-- SHA-256 fingerprints of the 32-byte AUTH key prefix are retained in a
-  per-boot history; reusing any key seen in the current boot fails closed.
+- SHA-256 fingerprints of the 32-byte AUTH key material are checked against a
+  256-entry history; reusing any seen key (including non-adjacent reuse) fails
+  closed.
+- The history is loaded at init from a root-only file
+  (`/private/var/db/com.retropineaple.ForbiddenItlwm.autounlock.keyfp`, mode
+  `0600`, magic/version `ITLAKFP1`). Only domain-separated SHA-256
+  fingerprints are stored; raw keys and peer identifiers are never persisted.
+- New fingerprint entries are written before the count header; loaded entries
+  enforce cross-boot reuse checks when the store is available. Full history
+  fails closed. If the file is missing, unreadable, corrupt, removed or rolled
+  back by local root, enforcement falls back to the current-boot in-memory
+  history; this is best-effort, not a boundary against local root or storage
+  rollback without secure attestation.
 - Raw previous keys are not retained; fingerprints are never logged or
   published.
-- TX CCMP PN starts from a cryptographic random value with headroom for the
-  exchange and overflow/zero guards.
+- TX CCMP PN/sequence starts from a cryptographic random 47-bit value with
+  headroom for the exchange and overflow/zero guards.
 - Key material is never logged or published in diagnostics.
 
-### Result gating
+### Protected-frame crypto path
 
-- RSSI is taken only from authenticated protected Watch responses.
-- Each burst uses the median of its three authenticated responses; completion
+- Protected request TX uses the firmware CCMP-128 key slot installed on the
+  monitor-station key entry and a CSPRNG-seeded initial transmit sequence, so
+  the driver hands plaintext protected Action frames to firmware on that path
+  (`kItlHybridFirmwareTxCcmp`, currently enabled).
+- Protected Watch response RX remains driver-side software CCMP decrypt + MIC
+  verification. The listener has no peer RX protection session for protected
+  category-9 responses, so firmware does not provide the same hardware
+  decrypt path as a normally associated station.
+- This is closer to the native crypto path than software TX+RX, but it is not
+  identical hardware offload on both directions.
+
+### Result metadata and gating
+
+- RSSI and channel are taken only from authenticated protected Watch responses.
+- Each burst uses the median of its three authenticated RSSI samples; completion
   uses the minimum of the four burst medians.
+- SNR is derived per authenticated response from the driver's hardware-reported
+  noise floor when that value is valid (`sc_noise` in a plausible range), uses
+  the per-burst median only when all three samples are valid, and otherwise
+  stays zero rather than being fabricated.
 - Threshold is `-68 dBm` by default and clamped to `[-120, -20]`.
 - Lowering the threshold weakens the gate; `-120` disables it explicitly and
   must be treated as unsafe.
+- BER, peak ratio, core IDs, PHY error, group-delay variance, RTT flags/status/
+  time and distance stay zero: the Intel RX descriptor does not expose
+  confirmed values for those fields, and `RTT=0` preserves the result contract.
+  The kernel overwrites the sample result timestamp in `rangingResult`.
 - No synthetic distance-0 fallback exists when the exchange or gate fails.
 
 ## Difference from native secure ranging
@@ -713,11 +760,14 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Aspect | Native secure ranging | This hybrid path |
 |---|---|---|
 | Protected exchange | Protected Apple ranging exchange | Same protected request/response exchange and CCMP key material |
+| Protected-frame crypto | Hardware/firmware CCMP on both directions | Firmware TX CCMP with seeded sequence; software RX CCMP decrypt/MIC on the listener |
 | Distance measurement | Trusted fine RX timing / ToF measurement | No trusted fine RX timing for protected category-9 responses; timing remains synthetic |
 | RTT/distance fields | Real measured values | `RTT=0`, `distance=0` |
+| Result metadata | Full native RSSI/SNR/BER/PHY/timing fields | Authenticated RSSI/channel, hardware-derived SNR when available, zeros for unavailable fields |
 | Completion decision | Physical range/time measurement and result validation | Authenticated exchange plus RSSI gate |
+| Exchange pacing | Native ranging state machine with retries | Observed ~30 ms cadence, 60 ms per-round timeout, up to two retries; partial bursts fail closed |
 | Watch-reported timing fields | Part of measurement data | Parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
-| Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot key-reuse history fails closed; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
+| Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot plus best-effort cross-boot fingerprint history fails closed; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
 
 The main gap is the measurement chain: on this Intel hardware there is no
 trusted fine RX timestamp for protected category-9 Watch responses.
@@ -768,11 +818,17 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   history, including non-adjacent reuse. Consecutive successful unlock attempts
   with this check active are consistent with fresh per-attempt keys in the
   tested flow.
-- The key-reuse history is in RAM and resets on reboot. If the Watch reuses a
-  stored key across reboots and no fresh challenge exists, an old complete
-  protected exchange could be replayed. Persistent fingerprint storage could
-  reduce this, but it is best-effort because local root/storage rollback cannot
-  be fully defended without attestation.
+- The key-fingerprint history is also loaded from and saved to a root-only
+  persistent file. A key reused across reboots is rejected when the stored
+  history is available. This remains best-effort: local root can delete or
+  roll back the file, and unreadable/corrupt storage falls back to the
+  current-boot history. It is not attestation and cannot prevent a local root
+  attacker from resetting freshness state.
+- If the 256-entry history is full, authentication fails closed until the
+  persistent store is reset by the local administrator.
+- If the Watch reuses a stored key across reboots and no fresh challenge exists
+  while the fingerprint history is unavailable/reset, an old complete
+  protected exchange could be replayed.
 - The Watch response authentication blob is keyed from Watch-local timing with
   fixed counters and no host-issued nonce. Host-visible absolute Watch timing
   is only exposed in unauthenticated timing fields, which can be spoofed or
@@ -806,15 +862,25 @@ trusted fine RX timestamp for protected category-9 Watch responses.
 ## What is feasible without changing the protocol
 
 - Continue using the protected exchange, CCMP MIC and authenticated Watch
-  responses.
-- Keep improving result-field fidelity from genuinely available hardware RX
-  metadata (RSSI/channel, and SNR/PHY error only where a trusted hardware
-  source exists).
-- Tighten exchange timing/retry/dialog handling and latency checks.
-- Add persistent, privacy-preserving key-reuse fingerprints as best-effort
-  cross-boot replay mitigation.
-- Investigate hardware-assisted CCMP TX/RX for key hygiene and closer behavior
-  to the native protected-frame path; this does not provide fine timing.
+  responses (implemented).
+- Populate result fields only from genuinely available hardware RX metadata:
+  authenticated RSSI/channel and hardware-derived SNR when the noise floor is
+  valid (implemented); leave BER/PHY-error/peak-ratio/core/group-delay and
+  timing fields zero rather than fabricating them.
+- Tighten exchange pacing, bounded retries, partial-burst failure and timing
+  checks (implemented; round timeout/tolerance constants remain tunable).
+- Persist privacy-preserving key-reuse fingerprints as a best-effort
+  cross-boot replay mitigation with explicit storage/tamper caveats
+  (implemented).
+- Use firmware/hardware CCMP for protected request TX and retain driver-side
+  CCMP verification/decrypt for listener RX (implemented with the caveats
+  above); this improves key-handling surface and fidelity but provides no fine
+  timing.
+- Remaining protocol-compatible work is mainly calibration/robustness: verify
+  the firmware TX path and persistent store on target hardware, calibrate SNR
+  validity and timing constants across AWDL scheduling states, and investigate
+  whether a firmware station/RXPROT arrangement can enable hardware RX CCMP
+  for peer responses.
 - Keep the feature opt-in and clearly labeled insecure.
 
 ## What requires hardware, firmware or protocol changes
@@ -824,6 +890,10 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   not expose it; the remaining route is firmware/hardware support or a
   different Wi-Fi chipset. Modifying the Intel firmware timestamp path is
   blocked by the firmware verification/trust boundary in the current setup.
+- **Hardware RX CCMP for listener peer responses:** requires firmware
+  station/RX protection-session support for the peer key; the current listener
+  path lacks an RXPROT session for the protected category-9 responses, so
+  driver-side software CCMP verification/decrypt remains.
 - **Host-issued freshness challenge or authenticated absolute Watch timing:**
   would address replay/freshness without relying on RSSI; this is a protocol
   change and cannot be added by the driver alone.
@@ -843,9 +913,15 @@ upstream base (`v0.8.0-alpha.1`):
 6. `06-autounlock-ranging-hooks.patch`
 7. `07-iwx-ranging-exchange.patch`
 
-The patch series applies cleanly in order to a clean tree. A clean build from
-the applied patches produced the same kext binary as the tested build, and the
-hardened build completed the Watch unlock described above.
+The patch series applies cleanly in order to a clean tree. The hardened build
+that was previously deployed and hardware-validated completed the Watch unlock
+described above (kext SHA-256
+`aaf786ebb485be8335c05d020a8d1cdd20a506c46a95dbb3f2e53aa3204ffa88`). The
+staged fidelity additions described in this document (SNR metadata, firmware TX
+CCMP, bounded round retries, Watch timing check and persistent fingerprint
+store) compile cleanly in the same per-file patch series as kext SHA-256
+`6ba05b85af91c597b6000909bfa03caa90a46190703417036dcbc551f49696e6`; target
+hardware validation of those latest additions is still pending.
 
 ## Non-claims
 
