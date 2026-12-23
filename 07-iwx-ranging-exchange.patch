@@ -1,5 +1,5 @@
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index ef99d10..6285c1d 100644
+index ef99d10..892937d 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -110,9 +110,11 @@
@@ -84,8 +84,8 @@ index ef99d10..6285c1d 100644
 +static constexpr uint64_t kItlHybridMaxRequestToFirstUS = 150000ULL;
 +static constexpr uint64_t kItlHybridMaxBurstGapUS = 100000ULL;
 +// Allowed mismatch between host-measured request->response time and the
-+// Watch-reported request-arrival->response-build elapsed time in TLV7. The
-+// field is u16 microseconds (truncated), authenticated by CCMP, and observed
++// Watch-reported request-arrival->response-build elapsed time. The field is
++// u16 microseconds (truncated), authenticated by CCMP, and observed
 +// to be within a few ms of the host measurement in normal exchanges. Tune this
 +// constant if AWDL scheduling on a target requires a wider failure margin;
 +// anomalous or missing Watch timing fields fail the exchange closed.
@@ -561,7 +561,7 @@ index ef99d10..6285c1d 100644
 +{
 +    if (!body || !elapsedUS || blen < 73)
 +        return false;
-+    // ThirdFTM carries the protected timing vendor IE at body35; the 23-byte
++    // ThirdFTM carries the protected timing field at body35; the 23-byte
 +    // timing block starts at body50 and offset 6 (body56..57) is the u16
 +    // request-arrival-to-build elapsed time in microseconds.
 +    // SecondFTM on the tested Watch uses a different vendor payload layout
