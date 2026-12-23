@@ -689,16 +689,16 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - Intra-burst frame-gap bound: 100 ms.
 - A partial burst with no next frame within the intra-burst bound fails closed.
 - Response timing metadata was observed to differ by response kind:
-  - FirstFTM (188-byte body): no TLV7 timing block.
-  - SecondFTM (169-byte body): one vendor IE `dd 93 00 17 f2 0b 01` containing
-    TLV2/TLV3; it has no TLV7 request-arrival-to-build elapsed field.
-  - ThirdFTM (121-byte body): vendor IE `dd 54 00 17 f2 0b 01 07 4d` carries
-    the 23-byte timing block at body50..72, with the u16 microsecond elapsed
-    value at body56..57.
+  - FirstFTM (188-byte body): no timing metadata block.
+  - SecondFTM (169-byte body): a different vendor payload layout with no
+    request-arrival-to-build elapsed field.
+  - ThirdFTM (121-byte body): carries the protected timing metadata block
+    with a u16 microsecond elapsed value.
 - For ThirdFTM, the Watch-reported elapsed time is compared with the
   host-measured request-to-response elapsed time. Missing, malformed, zero or
-  inconsistent ThirdFTM timing fields fail the exchange closed; applied to
-  SecondFTM would reject a valid response because its layout has no TLV7.
+  inconsistent ThirdFTM timing fields fail the exchange closed; applying the
+  ThirdFTM parser to SecondFTM would reject a valid response because its
+  layout has no such timing field.
 - The allowed mismatch is controlled by a compile-time constant
   (`kItlHybridWatchTimingToleranceUS`, currently 100 ms) and can be tuned if
   target AWDL scheduling requires a wider margin. In the successful hardware
@@ -767,7 +767,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Result metadata | Full native RSSI/SNR/BER/PHY/timing fields | Authenticated RSSI/channel, hardware-derived SNR when available, zeros for unavailable fields |
 | Completion decision | Physical range/time measurement and result validation | Authenticated exchange plus RSSI gate |
 | Exchange pacing | Native ranging state machine with retries | Observed ~30 ms cadence, 60 ms per-round timeout, up to two retries; partial bursts fail closed |
-| Watch-reported timing fields | Part of measurement data | ThirdFTM TLV7 elapsed parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
+| Watch-reported timing fields | Part of measurement data | ThirdFTM timing metadata parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
 | Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot fingerprint history fails closed; no persistent cross-boot store; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
 
 The main gap is the measurement chain: on this Intel hardware there is no
