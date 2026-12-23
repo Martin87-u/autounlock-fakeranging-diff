@@ -633,6 +633,14 @@ replacement for native secure Time-of-Flight ranging.
   staged metadata/firmware-TX/retry/timing-check additions were subsequently
   hardware-tested end-to-end (12 authenticated frames, 4 samples, minimum
   burst RSSI `-34 dBm`) and unlocked.
+- Final 2026-12-23 cleanup/hardening validation: cleaned patch build completed
+  the exchange and unlocked with minimum authenticated burst RSSI `-33 dBm`;
+  final kext SHA-256
+  `388ab4950505a3b3c1eba8da4d4600cbfbd052323670ca25721252cad5e125d4`.
+- Security posture remains experimental and opt-in: this is authenticated-RSSI
+  completion, not native secure ToF/distance verification; local relay or RF
+  amplification can still defeat it, and no persistent cross-boot key-reuse
+  store is included.
 
 ## Protected exchange
 
