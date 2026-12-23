@@ -940,11 +940,12 @@ body capture is kext SHA-256
 `35370b8f6254d4be2bba3dd6296a585fc01c61fbd2990cb1cc864a89782ea26e` (cleanup
 pass plus firmware/hardware RX CCMP via temporary Watch peer station, no
 driver-side CCMP decrypt fallback). Hardware RX CCMP was validated on the
-equivalent clean build before explanatory comments were added:
-`ItlwmRangingRx hw=12 sw=0`, unlock succeeded with authenticated minimum burst
-RSSI `-33 dBm`. The cleanup pass also removed debug diagnostics, dead
-software-TX/RX crypto paths, strict ThirdFTM marker offset, bounded
-failed-retry accounting, and 50 ms timing tolerance.
+equivalent clean build before explanatory comments were added: all 12
+responses were firmware-decrypted with no software fallback, and unlock
+succeeded with authenticated minimum burst RSSI `-33 dBm`. The cleanup pass
+also removed debug diagnostics, dead software-TX/RX crypto paths, strict
+ThirdFTM marker offset, bounded failed-retry accounting, and 50 ms timing
+tolerance.
 
 ## Non-claims
 
