@@ -621,8 +621,9 @@ replacement for native secure Time-of-Flight ranging.
 - RTT and distance remain synthetic zero. This is not equivalent to native
   secure ToF ranging.
 - Protected request TX uses the firmware CCMP key slot with a CSPRNG-seeded
-  transmit sequence; response authentication/decryption remains software
-  CCMP because the listener has no peer RX protection session.
+  transmit sequence; protected Watch response RX uses firmware/hardware CCMP
+  through a temporary Watch peer station and key slot, with no driver-side
+  CCMP decrypt fallback.
 - Key-fingerprint history is enforced per boot in memory; persistent
   cross-boot storage is not included.
 - On failure it stays fail-closed: no valid event-85 result is posted when the
@@ -633,10 +634,11 @@ replacement for native secure Time-of-Flight ranging.
   staged metadata/firmware-TX/retry/timing-check additions were subsequently
   hardware-tested end-to-end (12 authenticated frames, 4 samples, minimum
   burst RSSI `-34 dBm`) and unlocked.
-- Final 2026-12-23 cleanup/hardening validation: cleaned patch build completed
-  the exchange and unlocked with minimum authenticated burst RSSI `-33 dBm`;
-  final kext SHA-256
-  `388ab4950505a3b3c1eba8da4d4600cbfbd052323670ca25721252cad5e125d4`.
+- Final 2026-12-23 cleanup/hardening validation: firmware/hardware CCMP RX
+  validated (`hw=12 sw=0`), cleaned patch build completed the exchange and
+  unlocked with minimum authenticated burst RSSI `-33 dBm`; final source kext
+  SHA-256
+  `35370b8f6254d4be2bba3dd6296a585fc01c61fbd2990cb1cc864a89782ea26e`.
 - Security posture remains experimental and opt-in: this is authenticated-RSSI
   completion, not native secure ToF/distance verification; local relay or RF
   amplification can still defeat it, and no persistent cross-boot key-reuse
@@ -739,14 +741,20 @@ A channel-6 capture of a successful hardened exchange confirmed:
 
 - Protected request TX uses the firmware CCMP-128 key slot installed on the
   monitor-station key entry and a CSPRNG-seeded initial transmit sequence, so
-  the driver hands plaintext protected Action frames to firmware on that path
-  (`kItlHybridFirmwareTxCcmp`, currently enabled).
-- Protected Watch response RX remains driver-side software CCMP decrypt + MIC
-  verification. The listener has no peer RX protection session for protected
-  category-9 responses, so firmware does not provide the same hardware
-  decrypt path as a normally associated station.
-- This is closer to the native crypto path than software TX+RX, but it is not
-  identical hardware offload on both directions.
+  the driver hands plaintext protected Action frames to firmware on that path.
+- Firmware RX decryption matches the frame source against the firmware station
+  table, while the listener station has a wildcard address. For each ranging
+  session the driver therefore creates a temporary firmware station for the
+  Watch peer on a free AWDL peer station slot, installs the same CCMP key on
+  it, and lets firmware decrypt/MIC-check the protected responses. The
+  temporary station and both key slots are removed/cleared on success, cancel,
+  timeout, replacement, stop, and detach.
+- Only firmware-decrypted responses are accepted. There is no driver-side
+  CCMP decrypt fallback. If no free peer station slot or RX key slot is
+  available, the session fails closed.
+- Driver-side key material remains only for key-slot setup/cleanup and
+  key-fingerprint history; CCMP decryption/authentication is no longer done in
+  the driver.
 
 ### Result metadata and gating
 
@@ -875,14 +883,14 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   timing fields zero rather than fabricating them.
 - Tighten exchange pacing, bounded retries, partial-burst failure and timing
   checks (implemented; round timeout/tolerance constants remain tunable).
-- Use firmware/hardware CCMP for protected request TX and retain driver-side
-  CCMP verification/decrypt for listener RX (implemented with the caveats
-  above); this improves key-handling surface and fidelity but provides no fine
-  timing.
-- Remaining protocol-compatible work is mainly calibration/robustness: verify
-  the firmware TX path on target hardware, calibrate SNR validity and timing
-  constants across AWDL scheduling states, and investigate whether a firmware
-  station/RXPROT arrangement can enable hardware RX CCMP for peer responses.
+- Use firmware/hardware CCMP for protected request TX and protected response
+  RX using a temporary Watch peer firmware station, with no driver-side CCMP
+  decrypt fallback (implemented and hardware-validated); this improves
+  key-handling surface and fidelity but provides no fine timing.
+- Remaining protocol-compatible work is mainly calibration/robustness: reserve
+  the temporary RX station slot explicitly for production, calibrate SNR
+  validity and timing constants across AWDL scheduling states, and stress-test
+  peer-slot exhaustion and firmware-restart cleanup.
 - Cross-boot fingerprint persistence could reduce the reboot-replay residual,
   but is not included here because a boot-time/kext storage dependency was not
   acceptable; any future attempt needs a safer non-boot-blocking design and
@@ -896,10 +904,10 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   not expose it; the remaining route is firmware/hardware support or a
   different Wi-Fi chipset. Modifying the Intel firmware timestamp path is
   blocked by the firmware verification/trust boundary in the current setup.
-- **Hardware RX CCMP for listener peer responses:** requires firmware
-  station/RX protection-session support for the peer key; the current listener
-  path lacks an RXPROT session for the protected category-9 responses, so
-  driver-side software CCMP verification/decrypt remains.
+- **Hardware RX CCMP for listener peer responses:** implemented using a
+  temporary Watch peer firmware station + key slot; if no station slot is
+  available the exchange fails closed. Further production hardening would
+  reserve that slot explicitly instead of borrowing a free AWDL peer slot.
 - **Host-issued freshness challenge or authenticated absolute Watch timing:**
   would address replay/freshness without relying on RSSI; this is a protocol
   change and cannot be added by the driver alone.
@@ -929,11 +937,14 @@ hardware-validated end-to-end on the same Intel test machine (4 rounds, 12
 authenticated frames, 4 samples, minimum burst RSSI `-34 dBm`, unlock
 succeeded). The clean patch-series build after removing temporary diagnostic
 body capture is kext SHA-256
-`388ab4950505a3b3c1eba8da4d4600cbfbd052323670ca25721252cad5e125d4` (cleanup
-pass: debug diagnostics removed, dead software-TX path removed, strict ThirdFTM
-marker offset, bounded failed-retry accounting, 50 ms timing tolerance). This
-cleanup build was hardware-validated end-to-end; unlock succeeded with
-authenticated minimum burst RSSI `-33 dBm`.
+`35370b8f6254d4be2bba3dd6296a585fc01c61fbd2990cb1cc864a89782ea26e` (cleanup
+pass plus firmware/hardware RX CCMP via temporary Watch peer station, no
+driver-side CCMP decrypt fallback). Hardware RX CCMP was validated on the
+equivalent clean build before explanatory comments were added:
+`ItlwmRangingRx hw=12 sw=0`, unlock succeeded with authenticated minimum burst
+RSSI `-33 dBm`. The cleanup pass also removed debug diagnostics, dead
+software-TX/RX crypto paths, strict ThirdFTM marker offset, bounded
+failed-retry accounting, and 50 ms timing tolerance.
 
 ## Non-claims
 
