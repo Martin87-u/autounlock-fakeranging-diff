@@ -1,9 +1,9 @@
 diff --git a/ForbiddenItlwm/AutoUnlockRangingHooks.hpp b/ForbiddenItlwm/AutoUnlockRangingHooks.hpp
 new file mode 100644
-index 0000000..d01d7a0
+index 0000000..1d89c84
 --- /dev/null
 +++ b/ForbiddenItlwm/AutoUnlockRangingHooks.hpp
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,53 @@
 +//
 +//  AutoUnlockRangingHooks.hpp
 +//  Private interface between AutoUnlockRanging (ForbiddenItlwm) and the Intel
@@ -17,6 +17,7 @@ index 0000000..d01d7a0
 +
 +struct ItlHybridRangingSample {
 +    int32_t rssi;
++    int32_t snr;             // hardware-derived SNR estimate, 0 when unavailable
 +    uint32_t channel;
 +};
 +

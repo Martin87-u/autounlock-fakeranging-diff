@@ -1,5 +1,5 @@
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index ef99d10..34ab56c 100644
+index ef99d10..32e9e24 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -110,9 +110,11 @@
@@ -55,7 +55,7 @@ index ef99d10..34ab56c 100644
          quiesce(nullptr, this, device, nullptr, nullptr);
      }
      struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
-@@ -10146,13 +10152,809 @@ awdlCoexTxTimeout(void *arg)
+@@ -10146,13 +10152,899 @@ awdlCoexTxTimeout(void *arg)
          task_add(systq, &awdlCoexTxTaskEntry);
  }
  
@@ -73,6 +73,8 @@ index ef99d10..34ab56c 100644
 +    kItlHybridReasonPrepared = 1,
 +    kItlHybridReasonCancelled = 2,
 +    kItlHybridReasonTiming = 3,
++    kItlHybridReasonRetryExhausted = 4,
++    kItlHybridReasonIncomplete = 5,
 +};
 +
 +// Calibrated from the proven protected exchange (request->first Watch response
@@ -88,6 +90,16 @@ index ef99d10..34ab56c 100644
 +// constant if AWDL scheduling on a target requires a wider failure margin;
 +// anomalous or missing Watch timing fields fail the exchange closed.
 +static constexpr uint64_t kItlHybridWatchTimingToleranceUS = 100000ULL;
++// Observed request-to-next-request spacing is ~26-30 ms. A round is retried a
++// bounded number of times if no response frame starts within the timeout;
++// partial bursts and exhausted retries fail closed.
++static constexpr uint64_t kItlHybridRoundIntervalUS = 30000ULL;
++static constexpr uint64_t kItlHybridRoundTimeoutUS = 60000ULL;
++static constexpr unsigned kItlHybridMaxRoundRetries = 2;
++// Use firmware/hardware CCMP for protected request TX when the installed
++// monitor-station key slot accepts it. RX stays software-CCMP because the
++// listener has no RXPROT session for peer-decrypted responses.
++static constexpr bool kItlHybridFirmwareTxCcmp = true;
 +
 +struct ItlHybridCmd {
 +    uint32_t sessionId;
@@ -106,11 +118,14 @@ index ef99d10..34ab56c 100644
 +    uint64_t holdUntilUS;
 +    uint64_t nextTryUS;
 +    uint32_t roundsSent;
++    uint32_t roundRetries;
 +    uint32_t burstsDone;
 +    uint32_t burstFrames;
 +    int32_t burstRssi[4][3];
++    int32_t burstSnr[4][3];
 +    uint32_t burstChannel[4][3];
 +    int32_t sampleRssi[4];
++    int32_t sampleSnr[4];
 +    uint32_t sampleChannel[4];
 +    uint32_t sampleCount;
 +    int32_t aggregateRssi;
@@ -183,6 +198,7 @@ index ef99d10..34ab56c 100644
 +    tmp.aggregateRssi = itlHybrid.aggregateRssi;
 +    for (uint32_t i = 0; i < itlHybrid.sampleCount && i < 4; ++i) {
 +        tmp.samples[i].rssi = itlHybrid.sampleRssi[i];
++        tmp.samples[i].snr = itlHybrid.sampleSnr[i];
 +        tmp.samples[i].channel = itlHybrid.sampleChannel[i];
 +    }
 +    uint32_t seq = __atomic_load_n(&itlHybridPubSeq, __ATOMIC_RELAXED);
@@ -273,6 +289,8 @@ index ef99d10..34ab56c 100644
 +    return 0;
 +}
 +
++static bool itlHybridInitPnSeed();
++
 +static void itlHybridApplyCommand(ItlIwx *that, struct iwx_softc *sc)
 +{
 +    struct ItlHybridCmd cmd;
@@ -305,6 +323,7 @@ index ef99d10..34ab56c 100644
 +    itlHybrid.holdUntilUS = 0;
 +    itlHybrid.nextTryUS = 0;
 +    itlHybrid.pnInit = false;
++    itlHybridInitPnSeed();
 +    itlHybridPublish();
 +    itlHybridClearCmd(itlHybrid.sessionId);
 +}
@@ -515,10 +534,31 @@ index ef99d10..34ab56c 100644
 +}
 +
 +
++static bool itlHybridInitPnSeed()
++{
++    if (itlHybrid.pnInit)
++        return true;
++    uint8_t pnBytes[6];
++    read_random(pnBytes, sizeof(pnBytes));
++    uint64_t seed = 0;
++    for (int i = 5; i >= 0; --i)
++        seed = (seed << 8) | pnBytes[i];
++    itlHybridWipe(pnBytes, sizeof(pnBytes));
++    seed &= 0x7fffffffffffULL;    // leave room for a short exchange
++    if (!seed)
++        seed = 1;
++    itlHybrid.nextPn = seed;
++    itlHybrid.pnInit = true;
++    return true;
++}
++
 +static bool itlHybridInstallKey(ItlIwx *that, struct iwx_softc *sc, const uint8_t *key)
 +{
 +    // Install the AUTH key prefix (first 16 bytes) as CCMP-128 on the AWDL
-+    // listener station. The key is never logged or published.
++    // listener station. The key is never logged or published. The initial
++    // transmit sequence is the CSPRNG-derived PN seed used by hardware TX CCMP.
++    if (!itlHybrid.pnInit)
++        itlHybridInitPnSeed();
 +    uint32_t status = 0;
 +    int err = 0;
 +    for (unsigned mode = 0; mode < 2; ++mode) {
@@ -531,7 +571,7 @@ index ef99d10..34ab56c 100644
 +            flags |= IWX_STA_KEY_MFP;
 +        cmd.common.key_flags = htole16(flags);
 +        memcpy(cmd.common.key, key, 16);
-+        cmd.transmit_seq_cnt = htole64(0);
++        cmd.transmit_seq_cnt = htole64(itlHybrid.nextPn);
 +        status = 0;
 +        err = that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
 +        const bool ok = !err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_SUCCESS;
@@ -553,19 +593,8 @@ index ef99d10..34ab56c 100644
 +        return false;
 +    if (!body || !bodyLen || bodyLen + 24 > 128)
 +        return false;
-+    if (!itlHybrid.pnInit) {
-+        uint8_t pnBytes[6];
-+        read_random(pnBytes, sizeof(pnBytes));
-+        uint64_t seed = 0;
-+        for (int i = 5; i >= 0; --i)
-+            seed = (seed << 8) | pnBytes[i];
-+        itlHybridWipe(pnBytes, sizeof(pnBytes));
-+        seed &= 0x7fffffffffffULL;    // leave room for a short exchange
-+        if (!seed)
-+            seed = 1;
-+        itlHybrid.nextPn = seed;
-+        itlHybrid.pnInit = true;
-+    }
++    if (!itlHybrid.pnInit && !itlHybridInitPnSeed())
++        return false;
 +    uint8_t frame[128];
 +    memset(frame, 0, sizeof(frame));
 +    frame[0] = 0xd0;
@@ -580,24 +609,40 @@ index ef99d10..34ab56c 100644
 +    frame[22] = uint8_t((seq & 0x0f) << 4);
 +    frame[23] = uint8_t(seq >> 4);
 +    memcpy(frame + 24, body, bodyLen);
-+    if (itlHybrid.nextPn == 0 || itlHybrid.nextPn > 0xffffffffffffULL)
-+        return false;
-+    const uint64_t pn = itlHybrid.nextPn++;
 +    uint8_t wire[160];
-+    size_t outLen = 0;
-+    itlHybridCcmpEncrypt(frame, body, bodyLen, itlHybrid.key, pn, wire, &outLen);
-+    if (outLen > sizeof(wire) || outLen < 40)
-+        return false;
++    const uint8_t *txData = frame;
++    size_t txLen = 24 + bodyLen;
++    if (!kItlHybridFirmwareTxCcmp) {
++        if (itlHybrid.nextPn == 0 || itlHybrid.nextPn > 0xffffffffffffULL)
++            return false;
++        const uint64_t pn = itlHybrid.nextPn++;
++        size_t outLen = 0;
++        itlHybridCcmpEncrypt(frame, body, bodyLen, itlHybrid.key, pn, wire, &outLen);
++        if (outLen > sizeof(wire) || outLen < 40) {
++            itlHybridWipe(wire, sizeof(wire));
++            itlHybridWipe(frame, sizeof(frame));
++            return false;
++        }
++        txData = wire;
++        txLen = outLen;
++    }
 +    mbuf_t m = nullptr;
-+    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
-+        return false;
-+    if (mbuf_maxlen(m) < outLen) {
-+        mbuf_freem(m);
++    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m) {
++        itlHybridWipe(wire, sizeof(wire));
++        itlHybridWipe(frame, sizeof(frame));
 +        return false;
 +    }
-+    memcpy(mbuf_data(m), wire, outLen);
-+    mbuf_setlen(m, outLen);
-+    mbuf_pkthdr_setlen(m, outLen);
++    if (mbuf_maxlen(m) < txLen) {
++        mbuf_freem(m);
++        itlHybridWipe(wire, sizeof(wire));
++        itlHybridWipe(frame, sizeof(frame));
++        return false;
++    }
++    memcpy(mbuf_data(m), txData, txLen);
++    mbuf_setlen(m, txLen);
++    mbuf_pkthdr_setlen(m, txLen);
++    itlHybridWipe(wire, sizeof(wire));
++    itlHybridWipe(frame, sizeof(frame));
 +    struct ieee80211_node *node = ieee80211_ref_node(sc->sc_ic.ic_bss);
 +    if (!node) {
 +        mbuf_freem(m);
@@ -607,7 +652,7 @@ index ef99d10..34ab56c 100644
 +    awdlCoexSending = true;
 +    itlHybridTxSending = true;
 +    itlHybridTxProtected = true;
-+    itlHybridTxSwEncrypt = true;
++    itlHybridTxSwEncrypt = !kItlHybridFirmwareTxCcmp;
 +    itlHybrid.requestTxUS = awdlUptimeUS();
 +    itlHybrid.requestTxValid = true;
 +    itlHybrid.lastRxValid = false;
@@ -669,10 +714,17 @@ index ef99d10..34ab56c 100644
 +    itlHybridPublish();
 +}
 +
++static int32_t itlHybridMedian3(int32_t v0, int32_t v1, int32_t v2)
++{
++    if (v0 > v1) { const int32_t t = v0; v0 = v1; v1 = t; }
++    if (v1 > v2) { const int32_t t = v1; v1 = v2; v2 = t; }
++    if (v0 > v1) { const int32_t t = v0; v0 = v1; v1 = t; }
++    return v1;
++}
++
 +static void itlHybridNoteRxFrame(struct iwx_softc *sc, const uint8_t *cf, size_t len,
 +                                 uint32_t channel, int32_t rssiNorm)
 +{
-+    (void)sc;
 +    if (!itlHybridRxFrameMatch(cf, len))
 +        return;
 +    if (itlHybrid.burstsDone >= 4 || itlHybrid.burstFrames >= 3)
@@ -746,22 +798,34 @@ index ef99d10..34ab56c 100644
 +    int32_t rssi = rssiNorm + IWX_MIN_DBM;
 +    if (rssi > -1)
 +        rssi = -1;
++    int32_t snr = 0;
++    if (sc && sc->sc_noise < 0 && sc->sc_noise > -127) {
++        const int32_t value = rssi - sc->sc_noise;
++        if (value > 0 && value <= 100)
++            snr = value;
++    }
 +    itlHybrid.burstRssi[itlHybrid.burstsDone][slot] = rssi;
++    itlHybrid.burstSnr[itlHybrid.burstsDone][slot] = snr;
 +    itlHybrid.burstChannel[itlHybrid.burstsDone][slot] = channel;
 +    ++itlHybrid.burstFrames;
 +    ++itlHybrid.frameCount;
 +    if (itlHybrid.burstFrames == 3) {
-+        int32_t v0 = itlHybrid.burstRssi[itlHybrid.burstsDone][0];
-+        int32_t v1 = itlHybrid.burstRssi[itlHybrid.burstsDone][1];
-+        int32_t v2 = itlHybrid.burstRssi[itlHybrid.burstsDone][2];
-+        if (v0 > v1) { int32_t t = v0; v0 = v1; v1 = t; }
-+        if (v1 > v2) { int32_t t = v1; v1 = v2; v2 = t; }
-+        if (v0 > v1) { int32_t t = v0; v0 = v1; v1 = t; }
 +        const uint32_t b = itlHybrid.burstsDone;
-+        itlHybrid.sampleRssi[b] = v1;
++        itlHybrid.sampleRssi[b] = itlHybridMedian3(itlHybrid.burstRssi[b][0],
++                                                   itlHybrid.burstRssi[b][1],
++                                                   itlHybrid.burstRssi[b][2]);
++        if (itlHybrid.burstSnr[b][0] > 0 && itlHybrid.burstSnr[b][1] > 0 &&
++            itlHybrid.burstSnr[b][2] > 0) {
++            itlHybrid.sampleSnr[b] = itlHybridMedian3(itlHybrid.burstSnr[b][0],
++                                                      itlHybrid.burstSnr[b][1],
++                                                      itlHybrid.burstSnr[b][2]);
++        } else {
++            itlHybrid.sampleSnr[b] = 0;
++        }
 +        itlHybrid.sampleChannel[b] = itlHybrid.burstChannel[b][0];
 +        ++itlHybrid.burstsDone;
 +        itlHybrid.sampleCount = itlHybrid.burstsDone;
++        itlHybrid.roundRetries = 0;
 +        itlHybrid.burstFrames = 0;
 +        itlHybrid.lastRxValid = false;
 +        itlHybrid.requestTxValid = false;
@@ -814,8 +878,29 @@ index ef99d10..34ab56c 100644
 +        }
 +        itlHybrid.keyInstalled = true;
 +    }
-+    if (itlHybrid.roundsSent >= 4 || itlHybrid.burstsDone != itlHybrid.roundsSent)
++    bool retry = false;
++    if (itlHybrid.roundsSent > itlHybrid.burstsDone) {
++        if (itlHybrid.burstFrames > 0) {
++            if (!itlHybrid.lastRxValid || now < itlHybrid.lastRxUS ||
++                now - itlHybrid.lastRxUS > kItlHybridMaxBurstGapUS) {
++                itlHybridFail(kItlHybridReasonIncomplete);
++            }
++            return;
++        }
++        if (itlHybrid.requestTxValid && now >= itlHybrid.requestTxUS &&
++            now - itlHybrid.requestTxUS > kItlHybridRoundTimeoutUS) {
++            if (itlHybrid.roundRetries >= kItlHybridMaxRoundRetries) {
++                itlHybridFail(kItlHybridReasonRetryExhausted);
++                return;
++            }
++            retry = true;
++        } else {
++            return;
++        }
++    } else if (itlHybrid.roundsSent >= 4) {
 +        return;
++    }
++    const uint32_t roundIndex = retry ? itlHybrid.roundsSent - 1 : itlHybrid.roundsSent;
 +    static const uint8_t kRangingVendorIeCompact[] = {
 +        0xdd, 0x17, 0x00, 0x17, 0xf2, 0x0b, 0x01,
 +        0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x06, 0x10, 0x00, 0x00,
@@ -830,7 +915,7 @@ index ef99d10..34ab56c 100644
 +    body[1] = 32;
 +    body[2] = 0x01;
 +    size_t bodyLen = 3 + sizeof(kRangingVendorIeCompact);
-+    if (itlHybrid.roundsSent == 0) {
++    if (roundIndex == 0) {
 +        memcpy(body + 3, kRangingCe, sizeof(kRangingCe));
 +        memcpy(body + 3 + sizeof(kRangingCe), kRangingVendorIeCompact,
 +               sizeof(kRangingVendorIeCompact));
@@ -839,8 +924,13 @@ index ef99d10..34ab56c 100644
 +        memcpy(body + 3, kRangingVendorIeCompact, sizeof(kRangingVendorIeCompact));
 +    }
 +    if (itlHybridSendProtected(that, sc, body, bodyLen)) {
-+        ++itlHybrid.roundsSent;
-+        itlHybrid.nextTryUS = now + 30000ULL;
++        if (retry) {
++            ++itlHybrid.roundRetries;
++        } else {
++            ++itlHybrid.roundsSent;
++            itlHybrid.roundRetries = 0;
++        }
++        itlHybrid.nextTryUS = now + kItlHybridRoundIntervalUS;
 +        itlHybridPublish();
 +    } else {
 +        itlHybrid.nextTryUS = now + 20000ULL;
@@ -867,7 +957,7 @@ index ef99d10..34ab56c 100644
      if (!that->getMainWorkLoop() || !that->getMainCommandGate()) {
          // Too early in startup: try again later.
          timeout_add_msec(&awdlCoexTxTimer, kAwdlCoexTxPeriodMS);
-@@ -10166,13 +10968,16 @@ awdlCoexTxTask(void *arg)
+@@ -10166,13 +11058,16 @@ awdlCoexTxTask(void *arg)
              }, arg);
          return;
      }
@@ -885,7 +975,7 @@ index ef99d10..34ab56c 100644
      // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
      // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
      // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
-@@ -13182,6 +13987,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
+@@ -13182,6 +14077,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                      break;
                  }
              }
@@ -895,7 +985,7 @@ index ef99d10..34ab56c 100644
              if (awdlFrameDump) {
                  uint8_t dumpCopy[ItlAWDL::kFrameDumpBytes];
                  const size_t dumpLength = mbuf_len(m) < sizeof(dumpCopy) ? mbuf_len(m) : sizeof(dumpCopy);
-@@ -14360,14 +15168,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
+@@ -14360,14 +15258,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
       * the TID supplied in QoS frame headers and this TID is implicitly
       * verified as part of the CCMP nonce.
       */
@@ -913,7 +1003,7 @@ index ef99d10..34ab56c 100644
          if (itlRxDiag) {
              const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
                  ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
-@@ -17174,6 +17984,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17174,6 +18074,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
          }
      } else if (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue) {
          // The second context's frames: only valid AWDL action frames, in the gate, while it exists.
@@ -921,7 +1011,7 @@ index ef99d10..34ab56c 100644
          ItlAWDL::ActionFrame decoded;
          if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
              !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
-@@ -17182,17 +17993,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17182,17 +18083,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
              (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
                                                        !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
                                                        !ItlAWDL::isDelbaFrame(mtod(m, const uint8_t *), mbuf_len(m))) :
@@ -944,7 +1034,7 @@ index ef99d10..34ab56c 100644
              mbuf_freem(m);
              return EACCES;
          }
-@@ -17369,6 +18183,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17369,6 +18273,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
  #endif
      
      if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
@@ -957,7 +1047,7 @@ index ef99d10..34ab56c 100644
          k = ieee80211_get_txkey(ic, wh, ni);
          if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
              if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
-@@ -17380,6 +18200,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+@@ -17380,6 +18290,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
              k->k_tsc++;
              /* Hardware increments PN internally and adds IV. */
          }
@@ -965,7 +1055,7 @@ index ef99d10..34ab56c 100644
      } else
          flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
      //    totlen = m->m_pkthdr.len;
-@@ -21275,6 +22096,18 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
+@@ -21275,6 +22186,18 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
      }
  }
  
@@ -984,7 +1074,7 @@ index ef99d10..34ab56c 100644
  static int
  awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
  {
-@@ -21296,6 +22129,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+@@ -21296,6 +22219,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
          *width = IWX_PHY_VHT_CHANNEL_MODE20;
          return 6;
      }
