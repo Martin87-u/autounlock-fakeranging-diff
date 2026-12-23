@@ -1,5 +1,5 @@
 diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
-index 778501f..faeb07c 100644
+index 778501f..7024331 100644
 --- a/ForbiddenItlwm/AirportItlwmV2.cpp
 +++ b/ForbiddenItlwm/AirportItlwmV2.cpp
 @@ -13,6 +13,8 @@
@@ -33,7 +33,7 @@ index 778501f..faeb07c 100644
  #endif
  
  #define super IO80211Controller
-@@ -353,6 +362,903 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
+@@ -353,6 +362,907 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
  IO80211WorkQueue *_fWorkloop;
  IOCommandGate *_fCommandGate;
  
@@ -857,6 +857,10 @@ index 778501f..faeb07c 100644
 +    sAuthRole = role;
 +    sAuthKeyLen = keyLen;
 +    if (role == 3) {
++        // init() can run before the data volume is visible on some boots; retry
++        // loading the persistent history once authentication is actually used.
++        if (sSeenKeyCount == 0)
++            keyHistoryLoadLocked();
 +        if (sHaveStartPeer && !constTimeEqual(peer, sStartPeer, sizeof(peer))) {
 +            peerMismatch = true;
 +        } else if (sAuthPending && sSessionKeyValid &&
@@ -937,7 +941,7 @@ index 778501f..faeb07c 100644
  #if defined(ITL_AWDL_NATIVE)
  IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
  {
-@@ -668,6 +1574,14 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
+@@ -668,6 +1578,14 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
  }
  #endif
  
@@ -952,7 +956,7 @@ index 778501f..faeb07c 100644
  IOReturn ItlAWDLInterface::getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
  {
      if (!nativeState.accept)
-@@ -3109,6 +4023,7 @@ void AirportItlwm::releaseAll()
+@@ -3109,6 +4027,7 @@ void AirportItlwm::releaseAll()
  {
      // First, while the command gate the power calls use still exists.
      unregistPM();
@@ -960,7 +964,7 @@ index 778501f..faeb07c 100644
      // The watchdog uses the HAL and the gate, both released below.
      // Stop the watchdog first so watchdogAction cannot recreate itlUmiStatusTimer or itlPeerCacheTimer
      // while they are being torn down below.
-@@ -3631,6 +4546,7 @@ bool AirportItlwm::init(OSDictionary *properties)
+@@ -3631,6 +4550,7 @@ bool AirportItlwm::init(OSDictionary *properties)
      awdlManagementInputEnabled = false;
      awdlManagementActive = 0;
      setProperty("ItlwmAWDLInterfaceBuild", ITL_FORBIDDEN_BUILD);
@@ -968,7 +972,7 @@ index 778501f..faeb07c 100644
      setProperty("ItlwmAWDLInterfaceTestEnabled", awdlInterfaceTest ? kOSBooleanTrue : kOSBooleanFalse);
      OSNumber *requests = OSNumber::withNumber(static_cast<UInt64>(0), 64);
      if (requests) {
-@@ -4144,6 +5060,7 @@ void AirportItlwm::free()
+@@ -4144,6 +5064,7 @@ void AirportItlwm::free()
          IOFree(btcProfile, sizeof(struct apple80211_btc_profiles_data));
          btcProfile = NULL;
      }
@@ -976,7 +980,7 @@ index 778501f..faeb07c 100644
      super::free();
  }
  
-@@ -4664,7 +5581,7 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4664,7 +5585,7 @@ getCARD_CAPABILITIES(OSObject *object,
      // Tahoe wifip2pd checks raw capability byte 4, bit 0 before requesting
      // an AWDL interface (25G241, 0x1000483b5). Expose it only for bring-up.
      if (awdlInterfaceTest) {
@@ -985,7 +989,7 @@ index 778501f..faeb07c 100644
          // Native configureValidAWDLChannels tests capability byte 3 bit 5
          // (25G241, 0xffffff80021cab1e). Report physical supported bands from
          // the HAL channel table; this does not promise concurrent operation
-@@ -4680,6 +5597,13 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4680,6 +5601,13 @@ getCARD_CAPABILITIES(OSObject *object,
          if (band2 && band5)
              cd->capabilities[3] |= 0x20;
      }
@@ -999,7 +1003,7 @@ index 778501f..faeb07c 100644
      cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
          (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
          (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
-@@ -4705,7 +5629,7 @@ getCARD_CAPABILITIES(OSObject *object,
+@@ -4705,7 +5633,7 @@ getCARD_CAPABILITIES(OSObject *object,
      *(uint16_t *)&cd->capabilities[8] = 0x201;
  
      if (awdlInterfaceTest) {
@@ -1008,7 +1012,7 @@ index 778501f..faeb07c 100644
      }
  //
  //    cd->capabilities[2] |= 0x10;
-@@ -4912,6 +5836,10 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
+@@ -4912,6 +5840,10 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
      if (!ml_at_interrupt_context())
          XYLog("%s cmd: %s b1: %d b2: %d\n", __FUNCTION__, convertApple80211IOCTLToString((unsigned int)cmd), b1, b2);
  #ifdef AIRPORT_WCL
