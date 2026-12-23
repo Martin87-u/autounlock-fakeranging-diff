@@ -1,5 +1,5 @@
 diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
-index 778501f..6644d40 100644
+index 778501f..5c05426 100644
 --- a/ForbiddenItlwm/AirportItlwmV2.cpp
 +++ b/ForbiddenItlwm/AirportItlwmV2.cpp
 @@ -13,6 +13,8 @@
@@ -56,8 +56,8 @@ index 778501f..6644d40 100644
 +static bool sHaveAuthPeer = false;
 +static uint8_t sStartPeer[6] = {};
 +static bool sHaveStartPeer = false;
-+static uint8_t sSessionKey[16] = {};
-+static bool sSessionKeyValid = false;
++static uint8_t sPendingKeyFp[32] = {};
++static bool sPendingKeyFpValid = false;
 +static uint32_t sSessionId = 0;
 +static uint32_t sPollCount = 0;
 +static bool sAuthPending = false;
@@ -186,13 +186,13 @@ index 778501f..6644d40 100644
 +    sOwner = owner;
 +    sMinRssi = int32_t(minRssi);
 +    sLastPeerRssi = 0;
-+    memset(sSessionKey, 0, sizeof(sSessionKey));
++    wipe(sPendingKeyFp, sizeof(sPendingKeyFp));
 +    wipe(sSeenKeyFp, sizeof(sSeenKeyFp));
 +    sSeenKeyCount = 0;
 +    memset(sAuthPeer, 0, sizeof(sAuthPeer));
 +    memset(sStartPeer, 0, sizeof(sStartPeer));
 +    memset(sPendingPeer, 0, sizeof(sPendingPeer));
-+    sHaveAuthPeer = sHaveStartPeer = sSessionKeyValid = false;
++    sHaveAuthPeer = sHaveStartPeer = sPendingKeyFpValid = false;
 +    sAuthPending = false;
 +    sTimerState = 0;
 +    sSessionId = 0;
@@ -208,8 +208,8 @@ index 778501f..6644d40 100644
 +    sTimerState = 0;
 +    sPollCount = 0;
 +    sAuthPending = false;
-+    wipe(sSessionKey, sizeof(sSessionKey));
-+    sSessionKeyValid = false;
++    wipe(sPendingKeyFp, sizeof(sPendingKeyFp));
++    sPendingKeyFpValid = false;
 +    wipe(sAuthPeer, sizeof(sAuthPeer));
 +    sHaveAuthPeer = false;
 +    wipe(sStartPeer, sizeof(sStartPeer));
@@ -401,8 +401,8 @@ index 778501f..6644d40 100644
 +                         int(res.aggregateRssi), int(minRssi), peer[4], peer[5]);
 +            }
 +            sAuthPending = false;
-+            wipe(sSessionKey, sizeof(sSessionKey));
-+            sSessionKeyValid = false;
++            wipe(sPendingKeyFp, sizeof(sPendingKeyFp));
++            sPendingKeyFpValid = false;
 +        }
 +        IOLockUnlock(lock);
 +        if (stillSame && allow) {
@@ -425,8 +425,8 @@ index 778501f..6644d40 100644
 +            sTimerState = 0;
 +            sPollCount = 0;
 +            sAuthPending = false;
-+            wipe(sSessionKey, sizeof(sSessionKey));
-+            sSessionKeyValid = false;
++            wipe(sPendingKeyFp, sizeof(sPendingKeyFp));
++            sPendingKeyFpValid = false;
 +            snprintf(sLast, sizeof(sLast), "blocked exchange error %u peer ..:%02x:%02x",
 +                     unsigned(res.reason), peer[4], peer[5]);
 +        }
@@ -447,8 +447,8 @@ index 778501f..6644d40 100644
 +            sTimerState = 0;
 +            sPollCount = 0;
 +            sAuthPending = false;
-+            wipe(sSessionKey, sizeof(sSessionKey));
-+            sSessionKeyValid = false;
++            wipe(sPendingKeyFp, sizeof(sPendingKeyFp));
++            sPendingKeyFpValid = false;
 +            snprintf(sLast, sizeof(sLast), "blocked timeout peer ..:%02x:%02x", peer[4], peer[5]);
 +        }
 +        IOLockUnlock(lock);
@@ -685,8 +685,8 @@ index 778501f..6644d40 100644
 +    if (role == 3) {
 +        if (sHaveStartPeer && !constTimeEqual(peer, sStartPeer, sizeof(peer))) {
 +            peerMismatch = true;
-+        } else if (sAuthPending && sSessionKeyValid &&
-+                   constTimeEqual(key16, sSessionKey, sizeof(key16)) &&
++        } else if (sAuthPending && sPendingKeyFpValid &&
++                   constTimeEqual(keyFp, sPendingKeyFp, sizeof(keyFp)) &&
 +                   sHaveAuthPeer && constTimeEqual(peer, sAuthPeer, sizeof(peer))) {
 +            duplicate = true;
 +        } else if (seenKeyContains(keyFp)) {
@@ -699,8 +699,8 @@ index 778501f..6644d40 100644
 +            cancelSessionLocked();
 +            memcpy(sSeenKeyFp[sSeenKeyCount], keyFp, sizeof(keyFp));
 +            ++sSeenKeyCount;
-+            memcpy(sSessionKey, key16, sizeof(sSessionKey));
-+            sSessionKeyValid = true;
++            memcpy(sPendingKeyFp, keyFp, sizeof(sPendingKeyFp));
++            sPendingKeyFpValid = true;
 +            memcpy(sAuthPeer, peer, sizeof(sAuthPeer));
 +            sHaveAuthPeer = true;
 +            memcpy(sPeerMac, peer, sizeof(sPeerMac));

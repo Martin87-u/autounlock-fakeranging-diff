@@ -1,0 +1,29 @@
+diff --git a/include/AWDLPeerSlot.hpp b/include/AWDLPeerSlot.hpp
+index 7ecf08f..631ec1a 100644
+--- a/include/AWDLPeerSlot.hpp
++++ b/include/AWDLPeerSlot.hpp
+@@ -22,6 +22,7 @@ struct PeerSlot {
+     uint8_t addr[6] = {};
+     bool added = false;          // the station exists in the firmware
+     bool adding = false;         // its ADD_STA is in flight: addr already names the owner, so the slot isn't free
++    bool reserved = false;       // owned by the hybrid ranging path; data-path allocation must not use it
+     bool accepted = false;       // the peer accepted our send agreement
+     uint32_t epoch = 0;          // bumped on every add, so work for an older station is recognised
+     uint32_t width = 0;          // 80 or 20, the width the station was added with (0 before the first)
+@@ -157,12 +158,16 @@ inline PeerSlot *slotForRequest(PeerSlot *slots, unsigned usable, const uint8_t
+         return (slots[0].added || slots[0].adding) && !samePeer(slots[0].addr, peer) ? nullptr : &slots[0];
+     for (unsigned i = 0; i < usable; ++i) {
+         const PeerSlot &s = slots[i];
++        if (s.reserved)
++            continue;
+         if (((s.added || s.adding) && samePeer(s.addr, peer)) ||
+             (!s.added && !s.adding && samePeer(s.requests.peer(), peer)))
+             return &slots[i];
+     }
+     for (unsigned i = firstFree < usable ? firstFree : 0; i < usable; ++i) {
+         PeerSlot &s = slots[i];
++        if (s.reserved)
++            continue;
+         if (!s.added && !s.adding && s.requests.empty() && (i == 0 || s.failedGen != generation))
+             return &s;
+     }
