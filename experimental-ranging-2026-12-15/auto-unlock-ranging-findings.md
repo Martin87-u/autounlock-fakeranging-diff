@@ -634,12 +634,14 @@ replacement for native secure Time-of-Flight ranging.
   staged metadata/firmware-TX/retry/timing-check additions were subsequently
   hardware-tested end-to-end (12 authenticated frames, 4 samples, minimum
   burst RSSI `-34 dBm`) and unlocked.
-- Final 2026-12-23 hardware validation after the second hardening pass
+- Final 2026-12-23 hardware validation after the review hardening pass
   (MFP-only key install, reserved RX station slot, tracked teardown/cleanup,
-  key-residency reduction, serialized RX/workloop state, structural response
-  parsing): the cleaned build completed the exchange and unlocked. Final
-  source kext SHA-256
-  `8f30300d8671072d2e0e7f51de80d4522e453586ef054d9fa9e61bd81f521d97`.
+  key-residency reduction, serialized RX/workloop state with atomic filter
+  snapshot, firmware-crypto/channel gating before RX queueing, RX queue
+  wiping, 16-byte CCMP-key fingerprinting, bounded install retries, structural
+  response parsing): the cleaned build completed the exchange and unlocked.
+  Final source kext SHA-256
+  `2bb5b9deb1c530b2f1019ae46ff1928cc4ac24d1eccba807424f5270a3c18bb2`.
 - Security posture remains experimental and opt-in: this is authenticated-RSSI
   completion, not native secure ToF/distance verification; local relay or RF
   amplification can still defeat it, and no persistent cross-boot key-reuse
@@ -744,6 +746,15 @@ A channel-6 capture of a successful hardened exchange confirmed:
   mid-session aborts the session and discards old firmware state cleanly.
 - Key installation requires the MFP key flag for both the TX listener slot and
   the temporary RX peer slot; there is no non-MFP fallback.
+- The early RX filter snapshots atomic scalar fields (addresses packed into
+  words) behind a sequence counter. Only frames whose descriptor reports
+  successful firmware CCM decryption and MIC, on the expected channel, are
+  queued for the gated workloop; queue entries are wiped after processing and
+  on shutdown.
+- Install failures have bounded retries with backoff and fail the session
+  closed when exhausted. The duplicate/reuse fingerprint now hashes the
+  16-byte CCMP key prefix actually installed in firmware (not only the full
+  32-byte AUTH blob).
 - TX CCMP PN/sequence starts from a cryptographic random 47-bit value with
   headroom for the exchange and overflow/zero guards.
 - Key material is never logged or published in diagnostics.
@@ -958,15 +969,18 @@ hardware-validated end-to-end on the same Intel test machine (4 rounds, 12
 authenticated frames, 4 samples, minimum burst RSSI `-34 dBm`, unlock
 succeeded). The clean patch-series build after removing temporary diagnostic
 body capture is kext SHA-256
-`8f30300d8671072d2e0e7f51de80d4522e453586ef054d9fa9e61bd81f521d97` (second
+`2bb5b9deb1c530b2f1019ae46ff1928cc4ac24d1eccba807424f5270a3c18bb2` (review
 hardening pass). Hardware validation after the first cleanup pass reported all
 12 responses firmware-decrypted with no software fallback and unlock with
 minimum authenticated burst RSSI `-33 dBm`; after the second hardening pass
-(MFP-only install, reserved RX slot, tracked teardown, raw-key wipe,
-serialized RX queue, structural parsing) the clean build again unlocked
-successfully. The cleanup passes also removed debug diagnostics, dead
-software-TX/RX crypto paths, strict ThirdFTM marker offset, bounded
-failed-retry accounting, and 50 ms timing tolerance.
+and the review pass (bounded install retries, RX crypto/channel gating,
+atomic RX filter, queue wiping, 16-byte key-prefix fingerprint) the clean
+build again unlocked successfully. A stricter fixed-body/TLV-content check
+was tried during the review pass but hardware showed real responses vary in
+those contents, so structural IE/TLV/bound validation remains and those
+content assumptions were reverted. The cleanup passes also removed debug
+diagnostics, dead software-TX/RX crypto paths, strict ThirdFTM marker offset,
+bounded failed-retry accounting, and 50 ms timing tolerance.
 
 ## Non-claims
 
