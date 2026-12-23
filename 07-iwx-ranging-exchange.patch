@@ -1,5 +1,5 @@
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index ef99d10..07d72cd 100644
+index ef99d10..ee8e8c9 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -110,9 +110,11 @@
@@ -689,11 +689,11 @@ index ef99d10..07d72cd 100644
 +{
 +    if (!body || !elapsedUS || blen < 58)
 +        return false;
-+    // ThirdFTM carries the Apple vendor TLV7 timing IE at body35
-+    // (dd 54 00 17 f2 0b 01 07 4d ...); its 23-byte timing block starts at
-+    // body50 and offset 6 (body56..57) is the u16 request-arrival-to-build
-+    // elapsed time in microseconds. SecondFTM on the tested Watch uses a
-+    // different single vendor IE (dd 93, TLV2+TLV3) with no TLV7 elapsed.
++    // ThirdFTM carries the protected timing vendor IE; its 23-byte timing
++    // block starts 15 bytes after the IE start, and offset 6 of that block is
++    // the u16 request-arrival-to-build elapsed time in microseconds.
++    // SecondFTM on the tested Watch uses a different vendor payload layout
++    // with no such elapsed field.
 +    static const uint8_t kTimingIeMarker[] = {
 +        0xdd, 0x54, 0x00, 0x17, 0xf2, 0x0b, 0x01, 0x07, 0x4d
 +    };
@@ -718,8 +718,8 @@ index ef99d10..07d72cd 100644
 +static bool itlHybridTimingConsistent(const uint8_t *body, size_t blen, uint32_t slot,
 +                                      uint64_t rxUS)
 +{
-+    // FirstFTM has no timing block. SecondFTM on the tested Watch uses the
-+    // single dd 93 vendor IE (TLV2+TLV3) and has no TLV7 elapsed field.
++    // FirstFTM has no timing block. SecondFTM on the tested Watch uses a
++    // different vendor payload layout with no elapsed field.
 +    // Timing consistency is enforced only on ThirdFTM (slot 2).
 +    if (slot != 2)
 +        return true;
