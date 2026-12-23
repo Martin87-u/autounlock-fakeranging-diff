@@ -678,8 +678,9 @@ A channel-6 capture of a successful hardened exchange confirmed:
   RSSI metadata.
 - Each request round waits up to 60 ms for the first response and is retried
   at most twice (`kItlHybridRoundTimeoutUS`, `kItlHybridMaxRoundRetries`).
-  Partial bursts and exhausted retries fail closed; round pacing follows the
-  observed ~30 ms request interval.
+  Failed submission attempts also consume the retry budget; partial bursts and
+  exhausted retries fail closed; round pacing follows the observed ~30 ms
+  request interval.
 - Four complete authenticated bursts are required; missing/extra/malformed
   frames fail closed.
 
@@ -700,7 +701,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
   ThirdFTM parser to SecondFTM would reject a valid response because its
   layout has no such timing field.
 - The allowed mismatch is controlled by a compile-time constant
-  (`kItlHybridWatchTimingToleranceUS`, currently 100 ms) and can be tuned if
+  (`kItlHybridWatchTimingToleranceUS`, currently 50 ms) and can be tuned if
   target AWDL scheduling requires a wider margin. In the successful hardware
   test, Watch ThirdFTM elapsed was ~24.3 ms vs ~25.8 ms host elapsed.
 - These checks are defense-in-depth against delayed/queued relays and timing
@@ -711,6 +712,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 
 - Firmware key-slot cleanup on success, cancel, timeout, replacement, stop and
   detach.
+- Full hybrid state and published result wiping on shutdown/detach.
 - Volatile wiping of key material, key-install commands, command handoff
   structures and CCMP/AES temporary buffers.
 - SHA-256 fingerprints of the 32-byte AUTH key material are checked against a
@@ -919,7 +921,11 @@ hardware-validated end-to-end on the same Intel test machine (4 rounds, 12
 authenticated frames, 4 samples, minimum burst RSSI `-34 dBm`, unlock
 succeeded). The clean patch-series build after removing temporary diagnostic
 body capture is kext SHA-256
-`0057b746eda54b6e63e1df1c69994cc6f2349f11842b12dbfcb4ea4de778dfcf`.
+`388ab4950505a3b3c1eba8da4d4600cbfbd052323670ca25721252cad5e125d4` (cleanup
+pass: debug diagnostics removed, dead software-TX path removed, strict ThirdFTM
+marker offset, bounded failed-retry accounting, 50 ms timing tolerance). This
+cleanup build was hardware-validated end-to-end; unlock succeeded with
+authenticated minimum burst RSSI `-33 dBm`.
 
 ## Non-claims
 
