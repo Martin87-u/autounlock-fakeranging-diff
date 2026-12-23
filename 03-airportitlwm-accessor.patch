@@ -1,6 +1,14 @@
 diff --git a/ForbiddenItlwm/AirportItlwmV2.hpp b/ForbiddenItlwm/AirportItlwmV2.hpp
-index 0be3769..6845498 100644
+index b8987b2..bf84253 100644
 --- a/ForbiddenItlwm/AirportItlwmV2.hpp
 +++ b/ForbiddenItlwm/AirportItlwmV2.hpp
-@@ -90,0 +91 @@ public:
+@@ -89,6 +89,9 @@ public:
+     bool serviceAWDLTransmit();
+     unsigned queuedAWDLTransmit();
+     unsigned heldShortAWDLTransmit();
++    // Used by the opt-in experimental Auto Unlock ranging path to post
++    // ranging notifications. Returns null when awdl0 is not present.
 +    IO80211VirtualInterface *awdlRangingInterface() const { return fAWDLInterface; }
+     virtual bool init(OSDictionary *properties) override;
+     virtual void free() override;
+     virtual IOService* probe(IOService* provider, SInt32* score) override;

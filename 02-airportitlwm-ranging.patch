@@ -1,11 +1,41 @@
 diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
-index f61b5bc..69002fa 100644
+index 778501f..ebec5f5 100644
 --- a/ForbiddenItlwm/AirportItlwmV2.cpp
 +++ b/ForbiddenItlwm/AirportItlwmV2.cpp
-@@ -15,0 +16 @@
+@@ -13,6 +13,8 @@
+ #endif
+ #include <AWDLElection.hpp>
+ #include <ItlInfraReport.hpp>
 +#include "AutoUnlockRanging.hpp"
-@@ -331,0 +333,481 @@ IOCommandGate *_fCommandGate;
++#include "AutoUnlockRangingHooks.hpp"
+ 
+ // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
+ #ifndef ITL_FORBIDDEN_BUILD
+@@ -297,6 +299,7 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender);
+ #include <AWDLObservation.hpp>
+ #include <sys/_netstat.h>
+ #include <crypto/sha1.h>
++#include <crypto/sha2.h>
+ #include <net80211/ieee80211_priv.h>
+ #include <net80211/ieee80211_var.h>
+ 
+@@ -353,6 +356,740 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
+ IO80211WorkQueue *_fWorkloop;
+ IOCommandGate *_fCommandGate;
+ 
++// Opt-in experimental Auto Unlock hybrid ranging (issue #85).
++//
++// Enabled only by the explicit -itlawdlfakeranging boot argument on verified
++// builds. The driver runs the protected category-9 Watch request/follow-up
++// exchange, authenticates responses with CCMP-128 using the AUTH key prefix,
++// and gates event-85 delivery on the hardware RX RSSI of authenticated Watch
++// responses. RTT/distance remain synthetic zero; this is not equivalent to
++// native secure ToF ranging.
++// Peer addresses are published only as their last two bytes. Key material is
++// never copied out or logged.
 +namespace AutoUnlockRanging {
++static constexpr int32_t kDefaultMinRssi = -68;          // ~2.5-3 m indoors
++static constexpr uint32_t kHybridPollMax = 300;          // 3 s at 10 ms poll
 +static IOLock *sLock = nullptr;
 +static IOService *sOwner = nullptr;
 +static bool sRequested = false;
@@ -15,16 +45,59 @@ index f61b5bc..69002fa 100644
 +static uint16_t sAuthKeyLen = 0;
 +static uint8_t sPeerMac[6] = {};
 +static bool sPeerSeen = false;
-+static char sLast[96] = "none";
++static int32_t sMinRssi = kDefaultMinRssi;
++static int32_t sLastPeerRssi = 0;
++static char sLast[160] = "none";
 +static bool sAwWindowPosted = false;
-+// Synthetic event 84 (auth done) and event 85 (measurement result) are posted
-+// from a short timer after AUTH returns, not synchronously inside the handler:
-+// posting them inline makes the kernel's ranging-start path re-enter while the
-+// original start is still active, which produces a duplicate driver START and
-+// aborts the request.
 +static IOTimerEventSource *sEmitTimer = nullptr;
 +static uint8_t sPendingPeer[6] = {};
-+static uint8_t sPendingEmit = 0;   // 0 none, 1 emit event 84, 2 emit event 85
++static uint32_t sTimerState = 0;   // 0 none, 1 post event 84, 2 poll hybrid result
++static uint8_t sAuthPeer[6] = {};
++static bool sHaveAuthPeer = false;
++static uint8_t sStartPeer[6] = {};
++static bool sHaveStartPeer = false;
++static uint8_t sSessionKey[16] = {};
++static bool sSessionKeyValid = false;
++static uint32_t sSessionId = 0;
++static uint32_t sPollCount = 0;
++static bool sAuthPending = false;
++static constexpr unsigned kSeenKeyMax = 256;
++static uint8_t sSeenKeyFp[kSeenKeyMax][32] = {};
++static unsigned sSeenKeyCount = 0;
++
++static void wipe(void *ptr, size_t len)
++{
++    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
++    while (len--)
++        *p++ = 0;
++}
++
++static bool constTimeEqual(const uint8_t *a, const uint8_t *b, size_t n)
++{
++    uint8_t diff = 0;
++    for (size_t i = 0; i < n; ++i)
++        diff |= a[i] ^ b[i];
++    return diff == 0;
++}
++
++static void keyFingerprint(const uint8_t *key, size_t len, uint8_t out[32])
++{
++    static const uint8_t domain[] = "ForbiddenItlwm AutoUnlock ranging key fingerprint v1";
++    SHA2_CTX ctx;
++    SHA256Init(&ctx);
++    SHA256Update(&ctx, domain, sizeof(domain) - 1);
++    SHA256Update(&ctx, key, len);
++    SHA256Final(out, &ctx);
++    wipe(&ctx, sizeof(ctx));
++}
++
++static bool seenKeyContains(const uint8_t fp[32])
++{
++    unsigned found = 0;
++    for (unsigned i = 0; i < sSeenKeyCount; ++i)
++        found |= unsigned(constTimeEqual(fp, sSeenKeyFp[i], 32));
++    return found != 0;
++}
 +
 +static uint32_t readU32(const void *base, size_t offset)
 +{
@@ -42,9 +115,6 @@ index f61b5bc..69002fa 100644
 +    return value;
 +}
 +
-+// The last two address bytes, the project-wide convention for publishing a
-+// peer address (the registry is readable by any local user). "..:xx:yy" is
-+// eight characters, so the buffer must hold nine bytes including the NUL.
 +static void peerSuffix(const uint8_t *mac, char *out)
 +{
 +    snprintf(out, 10, "..:%02x:%02x", mac[4], mac[5]);
@@ -58,7 +128,7 @@ index f61b5bc..69002fa 100644
 +    if (!lock)
 +        return;
 +    char peer[10] = "--";
-+    char snapshot[160];
++    char snapshot[200];
 +    char last[sizeof(sLast)];
 +    IOService *owner = nullptr;
 +    IOLockLock(lock);
@@ -68,8 +138,10 @@ index f61b5bc..69002fa 100644
 +    }
 +    if (sPeerSeen)
 +        peerSuffix(sPeerMac, peer);
-+    snprintf(snapshot, sizeof(snapshot), "active=%d enableValue=%u authRole=%u authKeyLen=%u peer %s",
-+             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen), peer);
++    snprintf(snapshot, sizeof(snapshot),
++             "active=%d enableValue=%u authRole=%u authKeyLen=%u minRssi=%d lastRssi=%d peer %s",
++             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen),
++             int(sMinRssi), int(sLastPeerRssi), peer);
 +    memcpy(last, sLast, sizeof(last));
 +    last[sizeof(last) - 1] = 0;
 +    owner = sOwner;
@@ -80,8 +152,6 @@ index f61b5bc..69002fa 100644
 +    owner->release();
 +}
 +
-+// The synthetic path relies on verified platform layouts; harmless and
-+// inactive elsewhere.
 +bool enabled()
 +{
 +#if __IO80211_TARGET == __MAC_26_0
@@ -102,14 +172,48 @@ index f61b5bc..69002fa 100644
 +    int value = 0;
 +    if (!PE_parse_boot_argn("-itlawdlfakeranging", &value, sizeof(value)))
 +        return;
++    int minRssi = kDefaultMinRssi;
++    if (PE_parse_boot_argn("itlrange_min_rssi", &minRssi, sizeof(minRssi))) {
++        if (minRssi < -120)
++            minRssi = -120;
++        else if (minRssi > -20)
++            minRssi = -20;
++    }
 +    IOLock *lock = IOLockAlloc();
 +    if (!lock)
 +        return;
 +    sLock = lock;
 +    sOwner = owner;
++    sMinRssi = int32_t(minRssi);
++    sLastPeerRssi = 0;
++    memset(sSessionKey, 0, sizeof(sSessionKey));
++    wipe(sSeenKeyFp, sizeof(sSeenKeyFp));
++    sSeenKeyCount = 0;
++    memset(sAuthPeer, 0, sizeof(sAuthPeer));
++    memset(sStartPeer, 0, sizeof(sStartPeer));
++    memset(sPendingPeer, 0, sizeof(sPendingPeer));
++    sHaveAuthPeer = sHaveStartPeer = sSessionKeyValid = false;
++    sAuthPending = false;
++    sTimerState = 0;
++    sSessionId = 0;
 +    __atomic_store_n(&sRequested, true, __ATOMIC_RELEASE);
 +    publish();
 +#endif
++}
++
++static void cancelSessionLocked()
++{
++    if (sSessionId)
++        itlHybridRangingCancel(sSessionId);
++    sTimerState = 0;
++    sPollCount = 0;
++    sAuthPending = false;
++    wipe(sSessionKey, sizeof(sSessionKey));
++    sSessionKeyValid = false;
++    wipe(sAuthPeer, sizeof(sAuthPeer));
++    sHaveAuthPeer = false;
++    wipe(sStartPeer, sizeof(sStartPeer));
++    sHaveStartPeer = false;
 +}
 +
 +void stop()
@@ -119,8 +223,9 @@ index f61b5bc..69002fa 100644
 +    if (lock) {
 +        IOLockLock(lock);
 +        __atomic_store_n(&sRequested, false, __ATOMIC_RELEASE);
-+        sPendingEmit = 0;
-+        memset(sPendingPeer, 0, sizeof(sPendingPeer));
++        cancelSessionLocked();
++        wipe(sSeenKeyFp, sizeof(sSeenKeyFp));
++        sSeenKeyCount = 0;
 +        timer = sEmitTimer;
 +        sEmitTimer = nullptr;
 +        sRangingActive = false;
@@ -128,6 +233,7 @@ index f61b5bc..69002fa 100644
 +        sAuthRole = 0;
 +        sAuthKeyLen = 0;
 +        sPeerSeen = false;
++        sLastPeerRssi = 0;
 +        memset(sPeerMac, 0, sizeof(sPeerMac));
 +        sAwWindowPosted = false;
 +        snprintf(sLast, sizeof(sLast), "none");
@@ -151,7 +257,6 @@ index f61b5bc..69002fa 100644
 +    }
 +}
 +
-+// Post on awdl0, not the station interface. Synchronous delivery.
 +static bool postRangingMessage(IOService *controller, unsigned message, void *payload, unsigned long length)
 +{
 +    auto *owner = OSDynamicCast(AirportItlwm, controller);
@@ -171,28 +276,46 @@ index f61b5bc..69002fa 100644
 +    return true;
 +}
 +
-+// Build the synthetic measurement record (0x1c0 bytes): peer identifier at
-+// +0x1a..0x1f, zeroed sample array at +0x28, flags word 0x0050 at +0x1a8,
-+// distance 0 at +0x1ac, valid count 1 at +0x1b2, sample count 1 at +0x1b3.
-+static size_t buildMeasurement(uint8_t *out, size_t capacity, const uint8_t *peer)
++static size_t buildMeasurement(uint8_t *out, size_t capacity, const uint8_t *peer,
++                               const struct ItlHybridRangingResult *res)
 +{
-+    if (capacity < 0x1c0)
++    if (capacity < 0x1c0 || !res || res->sampleCount != 4)
 +        return 0;
 +    bzero(out, 0x1c0);
 +    memcpy(out + 0x1a, peer, 6);
 +    uint16_t flags = 0x0050;
 +    memcpy(out + 0x1a8, &flags, sizeof(flags));
-+    out[0x1b2] = 1;
-+    out[0x1b3] = 1;
++    float distance = 0.0f;                    // timing remains synthetic; RSSI is real
++    memcpy(out + 0x1ac, &distance, sizeof(distance));
++    out[0x1b2] = 4;                           // valid sample count
++    out[0x1b3] = 4;                           // sample count
++    for (unsigned i = 0; i < 4; ++i) {
++        uint8_t *s = out + 0x28 + i * 0x30;
++        int16_t rssi = static_cast<int16_t>(res->samples[i].rssi);
++        int16_t channel = static_cast<int16_t>(res->samples[i].channel);
++        memcpy(s + 0x06, &rssi, sizeof(rssi));       // RSSI
++        memcpy(s + 0x1c, &channel, sizeof(channel)); // CHANNEL
++        // All timing/error/RTT fields stay zero: RTT 0 keeps the result
++        // contract satisfied; the authenticated RSSI gate is the decision.
++    }
 +    return 0x1c0;
 +}
 +
-+// Post one synthetic measurement notification (event 85).
-+static void emitMeasurement(IOService *controller, const uint8_t *peer)
++static bool gateAllows(const struct ItlHybridRangingResult *res)
 +{
-+    uint8_t payload[0x1c0];
-+    size_t length = buildMeasurement(payload, sizeof(payload), peer);
-+    postRangingMessage(controller, 85, payload, length);
++    if (!res || res->state != kItlHybridRangingSuccess)
++        return false;
++    if (res->sampleCount != 4 || res->frameCount != 12)
++        return false;
++    if (sMinRssi <= -120)
++        return true;
++    if (res->aggregateRssi >= 0)
++        return false;                         // malformed RSSI (dBm must be negative)
++    for (unsigned i = 0; i < 4; ++i) {
++        if (res->samples[i].rssi >= 0)
++            return false;
++    }
++    return res->aggregateRssi >= sMinRssi;
 +}
 +
 +static void emitTimerFired(OSObject *owner, IOTimerEventSource *sender)
@@ -202,33 +325,38 @@ index f61b5bc..69002fa 100644
 +    IOLock *lock = sLock;
 +    if (!lock)
 +        return;
-+    uint8_t state = 0;
++    uint32_t state = 0;
++    uint32_t sessionId = 0;
 +    uint8_t peer[6] = {};
 +    IOService *target = nullptr;
 +    IOTimerEventSource *timer = nullptr;
 +    IOLockLock(lock);
-+    if (sRequested && sOwner && sPendingEmit) {
-+        state = sPendingEmit;
-+        memcpy(peer, sPendingPeer, 6);
-+        if (state == 1) {
-+            sPendingEmit = 2;
-+            if (sEmitTimer) {
-+                timer = sEmitTimer;
-+                timer->retain();
-+            }
-+        } else {
-+            sPendingEmit = 0;
++    if (!sRequested || !sOwner || !sTimerState) {
++        IOLockUnlock(lock);
++        return;
++    }
++    state = sTimerState;
++    sessionId = sSessionId;
++    memcpy(peer, sPendingPeer, sizeof(peer));
++    target = sOwner;
++    target->retain();
++    if (state == 1) {
++        sTimerState = 2;
++        sPollCount = 0;
++        if (sEmitTimer) {
++            timer = sEmitTimer;
++            timer->retain();
 +        }
-+        target = sOwner;
-+        target->retain();
++    } else if (state == 2) {
++        if (sEmitTimer) {
++            timer = sEmitTimer;
++            timer->retain();
++        }
++        ++sPollCount;
 +    }
 +    IOLockUnlock(lock);
-+    if (!target)
-+        return;
++
 +    if (state == 1) {
-+        // Synthetic authentication-done notification in the native shape:
-+        // type 1, status and reason zero, the peer from this request, and a
-+        // zero tail (the native builder zeroes it too).
 +        uint8_t payload[20] = {};
 +        uint32_t type = 1;
 +        memcpy(payload, &type, sizeof(type));
@@ -237,14 +365,100 @@ index f61b5bc..69002fa 100644
 +        if (timer) {
 +            bool rearm = false;
 +            IOLockLock(lock);
-+            rearm = sRequested && sOwner && sPendingEmit == 2;
++            rearm = sRequested && sOwner && sTimerState == 2 && sSessionId == sessionId;
 +            IOLockUnlock(lock);
 +            if (rearm)
-+                timer->setTimeoutMS(20);
++                timer->setTimeoutMS(10);
 +            timer->release();
 +        }
++        target->release();
++        return;
++    }
++
++    struct ItlHybridRangingResult res;
++    memset(&res, 0, sizeof(res));
++    const int got = itlHybridRangingPoll(sessionId, &res);
++    bool rearm = false;
++    if (got == 1 && res.state == kItlHybridRangingSuccess) {
++        int32_t minRssi = kDefaultMinRssi;
++        IOLockLock(lock);
++        minRssi = sMinRssi;
++        IOLockUnlock(lock);
++        const bool allow = (minRssi <= -120) || gateAllows(&res);
++        IOLockLock(lock);
++        const bool stillSame = sRequested && sOwner && sSessionId == sessionId && sTimerState == 2;
++        if (stillSame) {
++            sTimerState = 0;
++            sPollCount = 0;
++            sLastPeerRssi = res.aggregateRssi;
++            if (allow) {
++                snprintf(sLast, sizeof(sLast), "emit ok rssi=%d peer ..:%02x:%02x",
++                         int(res.aggregateRssi), peer[4], peer[5]);
++            } else {
++                snprintf(sLast, sizeof(sLast), "blocked rssi=%d < %d peer ..:%02x:%02x",
++                         int(res.aggregateRssi), int(minRssi), peer[4], peer[5]);
++            }
++            sAuthPending = false;
++            wipe(sSessionKey, sizeof(sSessionKey));
++            sSessionKeyValid = false;
++        }
++        IOLockUnlock(lock);
++        if (stillSame && allow) {
++            uint8_t payload[0x1c0];
++            const size_t length = buildMeasurement(payload, sizeof(payload), peer, &res);
++            if (length == 0x1c0) {
++                postRangingMessage(target, 85, payload, length);
++                postRangingMessage(target, 85, nullptr, 0);
++            }
++        }
++        if (stillSame && !allow) {
++            itlHybridRangingCancel(sessionId);
++        }
++        if (stillSame)
++            publish();
++    } else if (got == 1 && res.state != kItlHybridRangingPending) {
++        IOLockLock(lock);
++        const bool stillSame = sRequested && sOwner && sSessionId == sessionId && sTimerState == 2;
++        if (stillSame) {
++            sTimerState = 0;
++            sPollCount = 0;
++            sAuthPending = false;
++            wipe(sSessionKey, sizeof(sSessionKey));
++            sSessionKeyValid = false;
++            snprintf(sLast, sizeof(sLast), "blocked exchange error %u peer ..:%02x:%02x",
++                     unsigned(res.reason), peer[4], peer[5]);
++        }
++        IOLockUnlock(lock);
++        if (stillSame) {
++            itlHybridRangingCancel(sessionId);
++            publish();
++        }
 +    } else {
-+        emitMeasurement(target, peer);
++        uint32_t polls = 0;
++        IOLockLock(lock);
++        const bool stillSame = sRequested && sOwner && sSessionId == sessionId && sTimerState == 2;
++        if (stillSame)
++            polls = sPollCount;
++        if (stillSame && polls < kHybridPollMax)
++            rearm = true;
++        else if (stillSame) {
++            sTimerState = 0;
++            sPollCount = 0;
++            sAuthPending = false;
++            wipe(sSessionKey, sizeof(sSessionKey));
++            sSessionKeyValid = false;
++            snprintf(sLast, sizeof(sLast), "blocked timeout peer ..:%02x:%02x", peer[4], peer[5]);
++        }
++        IOLockUnlock(lock);
++        if (stillSame && !rearm) {
++            itlHybridRangingCancel(sessionId);
++            publish();
++        }
++    }
++    if (timer) {
++        if (rearm)
++            timer->setTimeoutMS(10);
++        timer->release();
 +    }
 +    target->release();
 +}
@@ -300,30 +514,16 @@ index f61b5bc..69002fa 100644
 +    return installed;
 +}
 +
-+static void scheduleAuthNotifications(const uint8_t *peer)
++static bool armTimer(uint32_t state, int timeoutMS)
 +{
 +    IOLock *lock = sLock;
-+    if (!lock)
-+        return;
-+    IOLockLock(lock);
-+    if (!sRequested || !sOwner) {
-+        IOLockUnlock(lock);
-+        return;
-+    }
-+    memcpy(sPendingPeer, peer, sizeof(sPendingPeer));
-+    sPendingEmit = 1;
-+    IOLockUnlock(lock);
-+    if (!ensureEmitTimer()) {
-+        IOLockLock(lock);
-+        if (sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0)
-+            sPendingEmit = 0;
-+        IOLockUnlock(lock);
-+        return;
-+    }
++    if (!lock || !ensureEmitTimer())
++        return false;
 +    IOTimerEventSource *timer = nullptr;
 +    bool arm = false;
 +    IOLockLock(lock);
-+    if (sRequested && sOwner && sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0) {
++    if (sRequested && sOwner) {
++        sTimerState = state;
 +        timer = sEmitTimer;
 +        if (timer)
 +            timer->retain();
@@ -333,15 +533,13 @@ index f61b5bc..69002fa 100644
 +    if (timer) {
 +        if (arm) {
 +            timer->cancelTimeout();
-+            timer->setTimeoutMS(30);
++            timer->setTimeoutMS(timeoutMS);
 +        }
 +        timer->release();
 +    }
++    return arm;
 +}
 +
-+// Post a minimal 36-byte availability-window start before START is processed;
-+// once per enable session, reset on disable/stop so another attempt can post
-+// it again.
 +static bool emitAwWindowStart(IOService *controller)
 +{
 +    uint8_t payload[36] = {};
@@ -352,15 +550,12 @@ index f61b5bc..69002fa 100644
 +{
 +    if (!enabled() || !sLock)
 +        return kIOReturnUnsupported;
-+    // A NULL request is kIOReturnInvalid (0xe0000001).
 +    if (!data)
 +        return kIOReturnInvalid;
 +    uint32_t enable = readU32(data, 4);
 +    bool postAwStart = false;
 +    char suffix[10] = "--";
 +    IOLockLock(sLock);
-+    // 0 is disable and any nonzero value is enable. It never touches the
-+    // ranging-active flag; only START/STOP do.
 +    sEnableValue = enable;
 +    if (enable != 0) {
 +        if (!sAwWindowPosted) {
@@ -369,7 +564,8 @@ index f61b5bc..69002fa 100644
 +        }
 +    } else {
 +        sAwWindowPosted = false;
-+        sPendingEmit = 0;
++        cancelSessionLocked();
++        sRangingActive = false;
 +    }
 +    if (sPeerSeen)
 +        peerSuffix(sPeerMac, suffix);
@@ -408,8 +604,6 @@ index f61b5bc..69002fa 100644
 +        peerSuffix(peer, suffix);
 +        channel = static_cast<const uint8_t *>(data)[0x38];
 +        bandwidth = readU16(data, 0x3a);
-+        // Native: the low word of the dword at +0x88, default 500 when zero,
-+        // masked to 16 bits; the count at +0x8a defaults to 128.
 +        interval = readU32(data, 0x88) & 0xffff;
 +        if (interval == 0)
 +            interval = 500;
@@ -418,9 +612,6 @@ index f61b5bc..69002fa 100644
 +            count = 128;
 +    }
 +    IOLockLock(sLock);
-+    // State machine: the ranging-active flag is compared against
-+    // (start_stop == 0), so START is accepted only while inactive and STOP
-+    // only while active; anything else is kIOReturnBadArgument (0xe00002c2).
 +    if (wantActive == sRangingActive) {
 +        snprintf(sLast, sizeof(sLast), "%s refused: already %s",
 +                 wantActive ? "start" : "stop", wantActive ? "active" : "inactive");
@@ -435,12 +626,21 @@ index f61b5bc..69002fa 100644
 +        return kIOReturnInvalid;
 +    }
 +    if (wantActive) {
++        if (sHaveAuthPeer && !constTimeEqual(peer, sAuthPeer, sizeof(peer))) {
++            cancelSessionLocked();
++            snprintf(sLast, sizeof(sLast), "start refused: peer mismatch");
++            IOLockUnlock(sLock);
++            publish();
++            return kIOReturnInvalid;
++        }
++        memcpy(sStartPeer, peer, sizeof(sStartPeer));
++        sHaveStartPeer = true;
 +        memcpy(sPeerMac, peer, sizeof(sPeerMac));
 +        sPeerSeen = true;
 +        snprintf(sLast, sizeof(sLast), "start chan=%u bw=%u int=%u cnt=%u peer %s",
 +                 channel, bandwidth, interval, count, suffix);
 +    } else {
-+        sPendingEmit = 0;
++        cancelSessionLocked();
 +        snprintf(sLast, sizeof(sLast), "stop");
 +    }
 +    sRangingActive = wantActive;
@@ -454,7 +654,6 @@ index f61b5bc..69002fa 100644
 +    (void)controller;
 +    if (!enabled() || !sLock)
 +        return kIOReturnUnsupported;
-+    // A NULL request or a zero key length is kIOReturnInvalid.
 +    if (!data)
 +        return kIOReturnInvalid;
 +    const uint32_t role = readU32(data, 4);
@@ -463,30 +662,109 @@ index f61b5bc..69002fa 100644
 +    memcpy(peer, static_cast<const uint8_t *>(data) + 0x22, sizeof(peer));
 +    char suffix[10] = "--";
 +    peerSuffix(peer, suffix);
++    if (keyLen == 0)
++        return kIOReturnInvalid;
++    if (role == 3 && keyLen < 32)
++        return kIOReturnInvalid;
++    uint8_t key16[16] = {};
++    uint8_t keyFp[32] = {};
++    memcpy(key16, static_cast<const uint8_t *>(data) + 0x30, sizeof(key16));
++    if (role == 3)
++        keyFingerprint(static_cast<const uint8_t *>(data) + 0x30, 32, keyFp);
++    bool arm = false;
++    bool duplicate = false;
++    bool peerMismatch = false;
++    bool keyReuse = false;
++    bool keyHistoryFull = false;
++    uint32_t sessionId = 0;
 +    IOLockLock(sLock);
 +    sAuthRole = role;
 +    sAuthKeyLen = keyLen;
-+    // The key blob at +0x30 is never copied out or logged, only its length:
-+    // there is no real ranging path here, and key material must not reach
-+    // the registry or the log.
-+    if (keyLen == 0) {
-+        snprintf(sLast, sizeof(sLast), "auth role=%u refused: no key", role);
-+        IOLockUnlock(sLock);
-+        publish();
-+        return kIOReturnInvalid;
++    if (role == 3) {
++        if (sHaveStartPeer && !constTimeEqual(peer, sStartPeer, sizeof(peer))) {
++            peerMismatch = true;
++        } else if (sAuthPending && sSessionKeyValid &&
++                   constTimeEqual(key16, sSessionKey, sizeof(key16)) &&
++                   sHaveAuthPeer && constTimeEqual(peer, sAuthPeer, sizeof(peer))) {
++            duplicate = true;
++        } else if (seenKeyContains(keyFp)) {
++            keyReuse = true;
++            cancelSessionLocked();
++        } else if (sSeenKeyCount >= kSeenKeyMax) {
++            keyHistoryFull = true;
++            cancelSessionLocked();
++        } else {
++            cancelSessionLocked();
++            memcpy(sSeenKeyFp[sSeenKeyCount], keyFp, sizeof(keyFp));
++            ++sSeenKeyCount;
++            memcpy(sSessionKey, key16, sizeof(sSessionKey));
++            sSessionKeyValid = true;
++            memcpy(sAuthPeer, peer, sizeof(sAuthPeer));
++            sHaveAuthPeer = true;
++            memcpy(sPeerMac, peer, sizeof(sPeerMac));
++            sPeerSeen = true;
++            if (++sSessionId == 0)
++                sSessionId = 1;
++            sessionId = sSessionId;
++            memcpy(sPendingPeer, peer, sizeof(sPendingPeer));
++            sAuthPending = true;
++            arm = true;
++        }
 +    }
-+    memcpy(sPeerMac, peer, sizeof(sPeerMac));
-+    sPeerSeen = true;
-+    snprintf(sLast, sizeof(sLast), "authRole=%u keyLen=%u peer %s", role, keyLen, suffix);
++    if (role == 3) {
++        if (peerMismatch)
++            snprintf(sLast, sizeof(sLast), "auth refused: peer mismatch");
++        else if (keyReuse)
++            snprintf(sLast, sizeof(sLast), "auth refused: key reused");
++        else if (keyHistoryFull)
++            snprintf(sLast, sizeof(sLast), "auth refused: key history full");
++        else if (duplicate)
++            snprintf(sLast, sizeof(sLast), "auth duplicate keyLen=%u peer %s", unsigned(keyLen), suffix);
++        else
++            snprintf(sLast, sizeof(sLast), "authRole=%u keyLen=%u peer %s", role, unsigned(keyLen), suffix);
++    }
 +    IOLockUnlock(sLock);
++    if (role == 3) {
++        if (peerMismatch || keyReuse || keyHistoryFull) {
++            wipe(key16, sizeof(key16));
++            wipe(keyFp, sizeof(keyFp));
++            publish();
++            return kIOReturnInvalid;
++        }
++        if (duplicate) {
++            wipe(key16, sizeof(key16));
++            wipe(keyFp, sizeof(keyFp));
++            publish();
++            return kIOReturnSuccess;
++        }
++        if (arm) {
++            itlHybridRangingArm(peer, key16, sessionId);
++            if (!armTimer(1, 15)) {
++                itlHybridRangingCancel(sessionId);
++                IOLockLock(sLock);
++                if (sSessionId == sessionId) {
++                    cancelSessionLocked();
++                    snprintf(sLast, sizeof(sLast), "auth refused: timer");
++                }
++                IOLockUnlock(sLock);
++            }
++        }
++    }
++    wipe(key16, sizeof(key16));
++    wipe(keyFp, sizeof(keyFp));
 +    publish();
-+    if (role == 3)
-+        scheduleAuthNotifications(peer);
 +    return kIOReturnSuccess;
 +}
 +} // namespace AutoUnlockRanging
 +
-@@ -615,0 +1098,7 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
+ #if defined(ITL_AWDL_NATIVE)
+ IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
+ {
+@@ -668,6 +1405,14 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
+ }
+ #endif
+ 
++// Experimental path only: acknowledge this set without reading the payload.
 +IOReturn ItlAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *)
 +{
 +    if (!AutoUnlockRanging::enabled())
@@ -494,14 +772,73 @@ index f61b5bc..69002fa 100644
 +    return kIOReturnSuccess;
 +}
 +
-@@ -2351,0 +2841 @@ void AirportItlwm::releaseAll()
+ IOReturn ItlAWDLInterface::getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
+ {
+     if (!nativeState.accept)
+@@ -3109,6 +3854,7 @@ void AirportItlwm::releaseAll()
+ {
+     // First, while the command gate the power calls use still exists.
+     unregistPM();
 +    AutoUnlockRanging::stop();
-@@ -2809,0 +3300 @@ bool AirportItlwm::init(OSDictionary *properties)
+     // The watchdog uses the HAL and the gate, both released below.
+     // Stop the watchdog first so watchdogAction cannot recreate itlUmiStatusTimer or itlPeerCacheTimer
+     // while they are being torn down below.
+@@ -3631,6 +4377,7 @@ bool AirportItlwm::init(OSDictionary *properties)
+     awdlManagementInputEnabled = false;
+     awdlManagementActive = 0;
+     setProperty("ItlwmAWDLInterfaceBuild", ITL_FORBIDDEN_BUILD);
 +    AutoUnlockRanging::init(this);
-@@ -3322,0 +3814 @@ void AirportItlwm::free()
+     setProperty("ItlwmAWDLInterfaceTestEnabled", awdlInterfaceTest ? kOSBooleanTrue : kOSBooleanFalse);
+     OSNumber *requests = OSNumber::withNumber(static_cast<UInt64>(0), 64);
+     if (requests) {
+@@ -4144,6 +4891,7 @@ void AirportItlwm::free()
+         IOFree(btcProfile, sizeof(struct apple80211_btc_profiles_data));
+         btcProfile = NULL;
+     }
 +    AutoUnlockRanging::cleanup();
-@@ -3917,0 +4410,4 @@ getCARD_CAPABILITIES(OSObject *object,
+     super::free();
+ }
+ 
+@@ -4664,7 +5412,7 @@ getCARD_CAPABILITIES(OSObject *object,
+     // Tahoe wifip2pd checks raw capability byte 4, bit 0 before requesting
+     // an AWDL interface (25G241, 0x1000483b5). Expose it only for bring-up.
+     if (awdlInterfaceTest) {
+-        cd->capabilities[4] |= 0x01;
++        cd->capabilities[4] |= 1;
+         // Native configureValidAWDLChannels tests capability byte 3 bit 5
+         // (25G241, 0xffffff80021cab1e). Report physical supported bands from
+         // the HAL channel table; this does not promise concurrent operation
+@@ -4680,6 +5428,13 @@ getCARD_CAPABILITIES(OSObject *object,
+         if (band2 && band5)
+             cd->capabilities[3] |= 0x20;
+     }
++    // Optional experimental synthetic Auto Unlock ranging (#85). The non-WCL path reports
++    // byte 7 = 132; the WCL path never did. Off by default: advertising this
++    // byte can make macOS enable other Continuity paths we haven't tested.
 +    if (AutoUnlockRanging::enabled()) {
 +        cd->capabilities[7] |= static_cast<uint8_t>(AutoUnlockRanging::kCapsMask);
-+        cd->capabilities[4] |= 0x01;
++        cd->capabilities[4] |= 1;  // ranging needs the AWDL peer interface
 +    }
+     cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
+         (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
+         (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+@@ -4705,7 +5460,7 @@ getCARD_CAPABILITIES(OSObject *object,
+     *(uint16_t *)&cd->capabilities[8] = 0x201;
+ 
+     if (awdlInterfaceTest) {
+-        cd->capabilities[4] |= 0x01;
++        cd->capabilities[4] |= 1;
+     }
+ //
+ //    cd->capabilities[2] |= 0x10;
+@@ -4912,6 +5667,10 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
+     if (!ml_at_interrupt_context())
+         XYLog("%s cmd: %s b1: %d b2: %d\n", __FUNCTION__, convertApple80211IOCTLToString((unsigned int)cmd), b1, b2);
+ #ifdef AIRPORT_WCL
++    // 575 = APPLE80211_IOC_OS_ELIGIBILITY. Acknowledged without reading the
++    // opaque payload; wifip2pd won't proceed with AWDL eligibility otherwise.
++    if (cmd == 575)
++        return kIOReturnSuccess;
+     noteUnhandledRequest(this, "ioctl", unsigned(cmd), 0);
+     return kIOReturnUnsupported;
+ #else

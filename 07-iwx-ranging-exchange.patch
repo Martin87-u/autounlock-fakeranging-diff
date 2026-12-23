@@ -1,0 +1,977 @@
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index ef99d10..0accff2 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -110,9 +110,11 @@
+ #include "../../ForbiddenItlwm/WCL/WCL.hpp"
+ #endif
+ #include "ItlIwx.hpp"
++#include "../../ForbiddenItlwm/AutoUnlockRangingHooks.hpp"
+ // The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
+ extern bool itlAWDLFlag(const char *name);
+ extern bool itlAWDLDefaults();
++extern bool itlAWDLBuildVerified();
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+ #include <FwData.h>
+@@ -1156,7 +1158,9 @@ static uint32_t awdlCoexQueueWritePointer = 0xffffffffU;
+ static void awdlLog(const char *, ...);
+ static void awdlTxLog(const char *, ...);
+ static void awdlStopTimers();
++static void itlHybridShutdown(ItlIwx *, struct iwx_softc *);
+ #include <crypto/sha1.h>
++#include <sys/random.h>
+ 
+ #include <IOKit/IOInterruptController.h>
+ #include <IOKit/IOCommandGate.h>
+@@ -1166,6 +1170,7 @@ static void awdlStopTimers();
+ #include <sys/_task.h>
+ #include <sys/pcireg.h>
+ #include <net80211/ieee80211_priv.h>
++#include <crypto/aes.h>
+ #include <pexpert/pexpert.h>
+ 
+ #define super ItlHalService
+@@ -1244,7 +1249,8 @@ detach(IOPCIDevice *device)
+ 
+     // The gate is looked up once. Without one (a start that failed before the HAL was given its
+     // controller) both steps run directly: nothing else can be running on the device then (audit F02).
+-    auto stopTimers = [](OSObject *, void *, void *, void *, void *) -> IOReturn {
++    auto stopTimers = [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
++        itlHybridShutdown(static_cast<ItlIwx *>(arg0), static_cast<struct iwx_softc *>(arg1));
+         awdlStopTimers();
+         return kIOReturnSuccess;
+     };
+@@ -1273,10 +1279,10 @@ detach(IOPCIDevice *device)
+     };
+     IOCommandGate *gate = getMainCommandGate();
+     if (gate) {
+-        gate->runAction(stopTimers);
++        gate->runAction(stopTimers, this, &com);
+         gate->runAction(quiesce, this, device);
+     } else {
+-        stopTimers(nullptr, nullptr, nullptr, nullptr, nullptr);
++        stopTimers(nullptr, this, &com, nullptr, nullptr);
+         quiesce(nullptr, this, device, nullptr, nullptr);
+     }
+     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
+@@ -10146,13 +10152,751 @@ awdlCoexTxTimeout(void *arg)
+         task_add(systq, &awdlCoexTxTaskEntry);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Hybrid Auto Unlock ranging engine (opt-in via -itlawdlfakeranging).
++// The state machine in ForbiddenItlwm arms one session from AUTHENTICATE
++// (peer + first 16 bytes of the ranging key). This engine performs the
++// protected category-9 Watch exchange, verifies CCMP MICs, records the
++// hardware RX RSSI of authenticated Watch responses and publishes a result
++// only after four complete response bursts. The key is never logged or
++// published and is wiped at session boundaries.
++// ---------------------------------------------------------------------------
++enum {
++    kItlHybridReasonNone = 0,
++    kItlHybridReasonPrepared = 1,
++    kItlHybridReasonCancelled = 2,
++};
++
++// Calibrated from the proven protected exchange (request->first Watch response
++// ~7.5-9 ms, intra-burst spacing ~7-8 ms). Generous upper bounds for AWDL
++// scheduling jitter; defense-in-depth against slow/queued relays only, not a
++// proximity proof.
++static constexpr uint64_t kItlHybridMaxRequestToFirstUS = 150000ULL;
++static constexpr uint64_t kItlHybridMaxBurstGapUS = 100000ULL;
++
++struct ItlHybridCmd {
++    uint32_t sessionId;
++    uint32_t cancel;
++    uint8_t peer[6];
++    uint8_t key[16];
++};
++
++struct ItlHybridState {
++    uint32_t sessionId;
++    uint8_t peer[6];
++    uint8_t key[16];
++    bool active;
++    uint32_t state;
++    uint32_t reason;
++    uint64_t holdUntilUS;
++    uint64_t nextTryUS;
++    uint32_t roundsSent;
++    uint32_t burstsDone;
++    uint32_t burstFrames;
++    int32_t burstRssi[4][3];
++    uint32_t burstChannel[4][3];
++    int32_t sampleRssi[4];
++    uint32_t sampleChannel[4];
++    uint32_t sampleCount;
++    int32_t aggregateRssi;
++    uint32_t frameCount;
++    bool keyInstalled;
++    bool lastPnValid;
++    uint64_t lastPn;
++    bool pnInit;
++    uint64_t nextPn;
++    uint64_t requestTxUS;
++    bool requestTxValid;
++    uint64_t lastRxUS;
++    bool lastRxValid;
++    bool dialogValid;
++    uint8_t lastDialog;
++    uint8_t burstFirstDialog;
++};
++
++static bool itlHybridTxSending;
++static bool itlHybridTxProtected;
++static bool itlHybridTxSwEncrypt;
++static struct ItlHybridCmd itlHybridCmd;
++static volatile uint32_t itlHybridCmdSeq;
++static struct ItlHybridState itlHybrid;
++static struct ItlHybridRangingResult itlHybridPublished;
++static volatile uint32_t itlHybridPubSeq;
++
++static void itlHybridWipe(void *ptr, size_t len)
++{
++    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
++    while (len--)
++        *p++ = 0;
++}
++
++static bool itlHybridReadCmd(struct ItlHybridCmd *out)
++{
++    for (unsigned tries = 0; tries < 8; ++tries) {
++        uint32_t seq1 = __atomic_load_n(&itlHybridCmdSeq, __ATOMIC_ACQUIRE);
++        if (seq1 & 1U)
++            continue;
++        memcpy(out, &itlHybridCmd, sizeof(*out));
++        uint32_t seq2 = __atomic_load_n(&itlHybridCmdSeq, __ATOMIC_ACQUIRE);
++        if (seq1 == seq2)
++            return true;
++    }
++    return false;
++}
++
++static void itlHybridClearCmd(uint32_t sessionId)
++{
++    uint32_t seq = __atomic_load_n(&itlHybridCmdSeq, __ATOMIC_RELAXED);
++    if (seq & 1U)
++        ++seq;
++    __atomic_store_n(&itlHybridCmdSeq, seq + 1U, __ATOMIC_RELEASE);
++    if (itlHybridCmd.sessionId == sessionId) {
++        itlHybridWipe(&itlHybridCmd, sizeof(itlHybridCmd));
++    }
++    __atomic_store_n(&itlHybridCmdSeq, seq + 2U, __ATOMIC_RELEASE);
++}
++
++static void itlHybridPublish()
++{
++    struct ItlHybridRangingResult tmp;
++    memset(&tmp, 0, sizeof(tmp));
++    tmp.sessionId = itlHybrid.sessionId;
++    tmp.state = itlHybrid.state;
++    tmp.reason = itlHybrid.reason;
++    tmp.frameCount = itlHybrid.frameCount;
++    tmp.sampleCount = itlHybrid.sampleCount;
++    tmp.aggregateRssi = itlHybrid.aggregateRssi;
++    for (uint32_t i = 0; i < itlHybrid.sampleCount && i < 4; ++i) {
++        tmp.samples[i].rssi = itlHybrid.sampleRssi[i];
++        tmp.samples[i].channel = itlHybrid.sampleChannel[i];
++    }
++    uint32_t seq = __atomic_load_n(&itlHybridPubSeq, __ATOMIC_RELAXED);
++    if (seq & 1U)
++        ++seq;
++    __atomic_store_n(&itlHybridPubSeq, seq + 1U, __ATOMIC_RELEASE);
++    itlHybridPublished = tmp;
++    __atomic_store_n(&itlHybridPubSeq, seq + 2U, __ATOMIC_RELEASE);
++}
++
++static void itlHybridResetState()
++{
++    itlHybridWipe(&itlHybrid, sizeof(itlHybrid));
++    itlHybrid.state = kItlHybridRangingPending;
++    itlHybrid.reason = kItlHybridReasonNone;
++}
++
++// Best-effort removal of the AUTH key prefix from the firmware key DB and
++// volatile wipe of the in-memory key. Called on success, cancel, timeout,
++// replacement, stop, and detach.
++static void itlHybridReleaseKey(ItlIwx *that, struct iwx_softc *sc)
++{
++    if (itlHybrid.keyInstalled) {
++        if (that && sc && !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
++            struct iwx_add_sta_key_cmd cmd;
++            memset(&cmd, 0, sizeof(cmd));
++            cmd.common.sta_id = IWX_MONITOR_STA_ID;
++            cmd.common.key_offset = 0;
++            cmd.common.key_flags = htole16(IWX_STA_KEY_NOT_VALID | IWX_STA_KEY_FLG_NO_ENC |
++                                           IWX_STA_KEY_FLG_WEP_KEY_MAP);
++            memcpy(cmd.common.key, itlHybrid.key, sizeof(itlHybrid.key));
++            uint32_t status = 0;
++            (void)that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
++            itlHybridWipe(&cmd, sizeof(cmd));
++        }
++        itlHybrid.keyInstalled = false;
++    }
++    itlHybridWipe(itlHybrid.key, sizeof(itlHybrid.key));
++}
++
++extern "C" void itlHybridRangingArm(const uint8_t *peer, const uint8_t *key16, uint32_t sessionId)
++{
++    if (!peer || !key16 || !sessionId)
++        return;
++    uint32_t seq = __atomic_load_n(&itlHybridCmdSeq, __ATOMIC_RELAXED);
++    if (seq & 1U)
++        ++seq;
++    __atomic_store_n(&itlHybridCmdSeq, seq + 1U, __ATOMIC_RELEASE);
++    itlHybridWipe(&itlHybridCmd, sizeof(itlHybridCmd));
++    itlHybridCmd.sessionId = sessionId;
++    memcpy(itlHybridCmd.peer, peer, sizeof(itlHybridCmd.peer));
++    memcpy(itlHybridCmd.key, key16, sizeof(itlHybridCmd.key));
++    __atomic_store_n(&itlHybridCmdSeq, seq + 2U, __ATOMIC_RELEASE);
++}
++
++extern "C" void itlHybridRangingCancel(uint32_t sessionId)
++{
++    if (!sessionId)
++        return;
++    uint32_t seq = __atomic_load_n(&itlHybridCmdSeq, __ATOMIC_RELAXED);
++    if (seq & 1U)
++        ++seq;
++    __atomic_store_n(&itlHybridCmdSeq, seq + 1U, __ATOMIC_RELEASE);
++    itlHybridWipe(&itlHybridCmd, sizeof(itlHybridCmd));
++    itlHybridCmd.sessionId = sessionId;
++    itlHybridCmd.cancel = 1;
++    __atomic_store_n(&itlHybridCmdSeq, seq + 2U, __ATOMIC_RELEASE);
++}
++
++extern "C" int itlHybridRangingPoll(uint32_t sessionId, struct ItlHybridRangingResult *out)
++{
++    if (!out || !sessionId)
++        return -1;
++    struct ItlHybridRangingResult tmp;
++    for (unsigned tries = 0; tries < 8; ++tries) {
++        uint32_t seq1 = __atomic_load_n(&itlHybridPubSeq, __ATOMIC_ACQUIRE);
++        if (seq1 & 1U)
++            continue;
++        memcpy(&tmp, &itlHybridPublished, sizeof(tmp));
++        uint32_t seq2 = __atomic_load_n(&itlHybridPubSeq, __ATOMIC_ACQUIRE);
++        if (seq1 == seq2) {
++            if (tmp.sessionId != sessionId)
++                return 0;
++            memcpy(out, &tmp, sizeof(*out));
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static void itlHybridApplyCommand(ItlIwx *that, struct iwx_softc *sc)
++{
++    struct ItlHybridCmd cmd;
++    if (!itlHybridReadCmd(&cmd) || !cmd.sessionId)
++        return;
++    if (cmd.cancel) {
++        if (itlHybrid.sessionId == cmd.sessionId) {
++            if (itlHybrid.active) {
++                itlHybrid.active = false;
++                itlHybrid.state = kItlHybridRangingCancelled;
++                itlHybrid.reason = kItlHybridReasonCancelled;
++                itlHybridPublish();
++            }
++            itlHybridReleaseKey(that, sc);
++        }
++        itlHybridClearCmd(cmd.sessionId);
++        return;
++    }
++    // A new AUTH session replaces any previous one; drop the old firmware key
++    // slot before arming the replacement.
++    itlHybridReleaseKey(that, sc);
++    itlHybridResetState();
++    itlHybrid.sessionId = cmd.sessionId;
++    memcpy(itlHybrid.peer, cmd.peer, sizeof(itlHybrid.peer));
++    memcpy(itlHybrid.key, cmd.key, sizeof(itlHybrid.key));
++    itlHybridWipe(&cmd, sizeof(cmd));
++    itlHybrid.active = true;
++    itlHybrid.state = kItlHybridRangingPending;
++    itlHybrid.reason = kItlHybridReasonPrepared;
++    itlHybrid.holdUntilUS = 0;
++    itlHybrid.nextTryUS = 0;
++    itlHybrid.pnInit = false;
++    itlHybridPublish();
++    itlHybridClearCmd(itlHybrid.sessionId);
++}
++
++static bool itlHybridRxFrameMatch(const uint8_t *cf, size_t len)
++{
++    if (!itlHybrid.active || itlHybrid.state != kItlHybridRangingPending)
++        return false;
++    if (!itlHybrid.requestTxValid || itlHybrid.roundsSent == 0 ||
++        itlHybrid.burstsDone >= itlHybrid.roundsSent)
++        return false;
++    if (!cf || len < 40)
++        return false;
++    if (cf[0] != 0xd0 || !(cf[1] & 0x40))
++        return false;
++    if (!awdlCoexAddrKnown || memcmp(cf + 4, awdlCoexAddr, 6) != 0)
++        return false;
++    if (memcmp(cf + 16, kAwdlBssid, 6) != 0)
++        return false;
++    if (memcmp(cf + 10, itlHybrid.peer, 6) != 0)
++        return false;
++    return true;
++}
++
++static bool itlHybridCcmpDecrypt(const uint8_t *frame, size_t len,
++                                       const uint8_t key[16], uint8_t *out,
++                                       size_t outCap, size_t *plainLen)
++{
++    const size_t hdrlen = 24;
++    if (!frame || len < hdrlen + 8 + 8 || !plainLen)
++        return false;
++    const uint8_t *iv = frame + hdrlen;
++    if (!(iv[3] & 0x20))
++        return false;
++    const uint8_t *ct = frame + hdrlen + 8;
++    const size_t clen = len - hdrlen - 8 - 8;
++    if (clen > outCap)
++        return false;
++    const uint8_t *mic = frame + len - 8;
++    const uint64_t pn = (uint64_t)iv[0] | ((uint64_t)iv[1] << 8) |
++        ((uint64_t)iv[4] << 16) | ((uint64_t)iv[5] << 24) |
++        ((uint64_t)iv[6] << 32) | ((uint64_t)iv[7] << 40);
++    uint8_t auth[32];
++    memset(auth, 0, sizeof(auth));
++    auth[0] = 0;
++    auth[1] = 22;
++    auth[2] = frame[0];
++    auth[3] = frame[1] & ~uint8_t(0x08 | 0x10 | 0x20);
++    memcpy(&auth[4], frame + 4, 6);   // A1
++    memcpy(&auth[10], frame + 10, 6); // A2
++    memcpy(&auth[16], frame + 16, 6); // A3
++    auth[22] = frame[22] & ~uint8_t(0xf0);
++    auth[23] = 0;
++    uint8_t nonce[13];
++    memset(nonce, 0, sizeof(nonce));
++    nonce[0] = 0x10; // robust management frame
++    memcpy(&nonce[1], frame + 10, 6);
++    nonce[7] = uint8_t(pn >> 40);
++    nonce[8] = uint8_t(pn >> 32);
++    nonce[9] = uint8_t(pn >> 24);
++    nonce[10] = uint8_t(pn >> 16);
++    nonce[11] = uint8_t(pn >> 8);
++    nonce[12] = uint8_t(pn);
++
++    uint8_t b[16], a[16], s0[16], s[16];
++    AES_CTX ctx;
++    AES_Setkey(&ctx, key, 16);
++    b[0] = 89;
++    memcpy(&b[1], nonce, 13);
++    b[14] = uint8_t(clen >> 8);
++    b[15] = uint8_t(clen);
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[i];
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[16 + i];
++    AES_Encrypt(&ctx, b, b);
++    a[0] = 1;
++    memcpy(&a[1], nonce, 13);
++    a[14] = 0;
++    a[15] = 0;
++    AES_Encrypt(&ctx, a, s0);
++    uint16_t ctr = 1;
++    a[14] = uint8_t(ctr >> 8);
++    a[15] = uint8_t(ctr);
++    AES_Encrypt(&ctx, a, s);
++    size_t j = 0;
++    for (size_t i = 0; i < clen; ++i) {
++        const uint8_t pt = ct[i] ^ s[j];
++        out[i] = pt;
++        b[j] ^= pt;
++        if (++j < 16)
++            continue;
++        AES_Encrypt(&ctx, b, b);
++        ++ctr;
++        a[14] = uint8_t(ctr >> 8);
++        a[15] = uint8_t(ctr);
++        AES_Encrypt(&ctx, a, s);
++        j = 0;
++    }
++    if (j != 0)
++        AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 8; ++i)
++        b[i] ^= s0[i];
++    uint8_t diff = 0;
++    for (int i = 0; i < 8; ++i)
++        diff |= mic[i] ^ b[i];
++    itlHybridWipe(&ctx, sizeof(ctx));
++    itlHybridWipe(b, sizeof(b));
++    itlHybridWipe(a, sizeof(a));
++    itlHybridWipe(s0, sizeof(s0));
++    itlHybridWipe(s, sizeof(s));
++    itlHybridWipe(auth, sizeof(auth));
++    itlHybridWipe(nonce, sizeof(nonce));
++    if (diff)
++        return false;
++    *plainLen = clen;
++    return true;
++}
++
++
++static void itlHybridCcmpEncrypt(const uint8_t hdr[24], const uint8_t *pt,
++                                       size_t ptLen, const uint8_t key[16],
++                                       uint64_t pn, uint8_t *out, size_t *outLen)
++{
++    memset(out, 0, 24 + 8 + ptLen + 8);
++    memcpy(out, hdr, 24);
++    out[24] = uint8_t(pn);
++    out[25] = uint8_t(pn >> 8);
++    out[26] = 0;
++    out[27] = 0x20;
++    out[28] = uint8_t(pn >> 16);
++    out[29] = uint8_t(pn >> 24);
++    out[30] = uint8_t(pn >> 32);
++    out[31] = uint8_t(pn >> 40);
++    uint8_t auth[32];
++    memset(auth, 0, sizeof(auth));
++    auth[0] = 0;
++    auth[1] = 22;
++    auth[2] = hdr[0];
++    auth[3] = hdr[1] & ~uint8_t(0x08 | 0x10 | 0x20);
++    memcpy(&auth[4], hdr + 4, 6);
++    memcpy(&auth[10], hdr + 10, 6);
++    memcpy(&auth[16], hdr + 16, 6);
++    auth[22] = hdr[22] & ~uint8_t(0xf0);
++    auth[23] = 0;
++    uint8_t nonce[13];
++    memset(nonce, 0, sizeof(nonce));
++    nonce[0] = 0x10;
++    memcpy(&nonce[1], hdr + 10, 6);
++    nonce[7] = uint8_t(pn >> 40);
++    nonce[8] = uint8_t(pn >> 32);
++    nonce[9] = uint8_t(pn >> 24);
++    nonce[10] = uint8_t(pn >> 16);
++    nonce[11] = uint8_t(pn >> 8);
++    nonce[12] = uint8_t(pn);
++
++    AES_CTX ctx;
++    AES_Setkey(&ctx, key, 16);
++    uint8_t b[16], a[16], s0[16], s[16], blk[16];
++    b[0] = 89;
++    memcpy(&b[1], nonce, 13);
++    b[14] = uint8_t(ptLen >> 8);
++    b[15] = uint8_t(ptLen);
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[i];
++    AES_Encrypt(&ctx, b, b);
++    for (int i = 0; i < 16; ++i)
++        b[i] ^= auth[16 + i];
++    AES_Encrypt(&ctx, b, b);
++    for (size_t off = 0; off < ptLen; off += 16) {
++        memset(blk, 0, sizeof(blk));
++        const size_t n = (ptLen - off) < 16 ? (ptLen - off) : 16;
++        memcpy(blk, pt + off, n);
++        for (int i = 0; i < 16; ++i)
++            b[i] ^= blk[i];
++        AES_Encrypt(&ctx, b, b);
++    }
++    a[0] = 1;
++    memcpy(&a[1], nonce, 13);
++    a[14] = 0;
++    a[15] = 0;
++    AES_Encrypt(&ctx, a, s0);
++    for (int i = 0; i < 8; ++i)
++        b[i] ^= s0[i];
++    memcpy(out + 32 + ptLen, b, 8);
++    uint16_t ctr = 0;
++    for (size_t off = 0; off < ptLen; off += 16) {
++        ++ctr;
++        a[14] = uint8_t(ctr >> 8);
++        a[15] = uint8_t(ctr);
++        AES_Encrypt(&ctx, a, s);
++        const size_t n = (ptLen - off) < 16 ? (ptLen - off) : 16;
++        for (size_t i = 0; i < n; ++i)
++            out[32 + off + i] = pt[off + i] ^ s[i];
++    }
++    itlHybridWipe(&ctx, sizeof(ctx));
++    itlHybridWipe(b, sizeof(b));
++    itlHybridWipe(a, sizeof(a));
++    itlHybridWipe(s0, sizeof(s0));
++    itlHybridWipe(s, sizeof(s));
++    itlHybridWipe(blk, sizeof(blk));
++    itlHybridWipe(auth, sizeof(auth));
++    itlHybridWipe(nonce, sizeof(nonce));
++    *outLen = 24 + 8 + ptLen + 8;
++}
++
++
++static bool itlHybridInstallKey(ItlIwx *that, struct iwx_softc *sc, const uint8_t *key)
++{
++    // Install the AUTH key prefix (first 16 bytes) as CCMP-128 on the AWDL
++    // listener station. The key is never logged or published.
++    uint32_t status = 0;
++    int err = 0;
++    for (unsigned mode = 0; mode < 2; ++mode) {
++        struct iwx_add_sta_key_cmd cmd;
++        memset(&cmd, 0, sizeof(cmd));
++        cmd.common.sta_id = IWX_MONITOR_STA_ID;
++        cmd.common.key_offset = 0;
++        uint16_t flags = IWX_STA_KEY_FLG_CCM | IWX_STA_KEY_FLG_WEP_KEY_MAP;
++        if (mode == 0)
++            flags |= IWX_STA_KEY_MFP;
++        cmd.common.key_flags = htole16(flags);
++        memcpy(cmd.common.key, key, 16);
++        cmd.transmit_seq_cnt = htole64(0);
++        status = 0;
++        err = that->iwx_send_cmd_pdu_status(sc, IWX_ADD_STA_KEY, sizeof(cmd), &cmd, &status);
++        const bool ok = !err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_SUCCESS;
++        itlHybridWipe(&cmd, sizeof(cmd));
++        if (ok)
++            return true;
++    }
++    return false;
++}
++
++static bool itlHybridSendProtected(ItlIwx *that, struct iwx_softc *sc,
++                                   const uint8_t *body, size_t bodyLen)
++{
++    if (!itlHybrid.active || itlHybrid.state != kItlHybridRangingPending)
++        return false;
++    if (!awdlCoexAddrKnown || !awdlCoexAddrApplied || !awdlCoexTxStaAdded ||
++        !awdlCoexAdded || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) ||
++        sc->txq[awdlCoexQueue].queued != 0 || awdlCoexInFlight || !sc->sc_ic.ic_bss)
++        return false;
++    if (!body || !bodyLen || bodyLen + 24 > 128)
++        return false;
++    if (!itlHybrid.pnInit) {
++        uint8_t pnBytes[6];
++        read_random(pnBytes, sizeof(pnBytes));
++        uint64_t seed = 0;
++        for (int i = 5; i >= 0; --i)
++            seed = (seed << 8) | pnBytes[i];
++        itlHybridWipe(pnBytes, sizeof(pnBytes));
++        seed &= 0x7fffffffffffULL;    // leave room for a short exchange
++        if (!seed)
++            seed = 1;
++        itlHybrid.nextPn = seed;
++        itlHybrid.pnInit = true;
++    }
++    uint8_t frame[128];
++    memset(frame, 0, sizeof(frame));
++    frame[0] = 0xd0;
++    frame[1] = 0x40;
++    frame[2] = 0x3c;
++    frame[3] = 0x00;
++    memcpy(frame + 4, itlHybrid.peer, 6);
++    memcpy(frame + 10, awdlCoexAddr, 6);
++    memcpy(frame + 16, kAwdlBssid, 6);
++    static uint16_t seq;
++    ++seq;
++    frame[22] = uint8_t((seq & 0x0f) << 4);
++    frame[23] = uint8_t(seq >> 4);
++    memcpy(frame + 24, body, bodyLen);
++    if (itlHybrid.nextPn == 0 || itlHybrid.nextPn > 0xffffffffffffULL)
++        return false;
++    const uint64_t pn = itlHybrid.nextPn++;
++    uint8_t wire[160];
++    size_t outLen = 0;
++    itlHybridCcmpEncrypt(frame, body, bodyLen, itlHybrid.key, pn, wire, &outLen);
++    if (outLen > sizeof(wire) || outLen < 40)
++        return false;
++    mbuf_t m = nullptr;
++    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
++        return false;
++    if (mbuf_maxlen(m) < outLen) {
++        mbuf_freem(m);
++        return false;
++    }
++    memcpy(mbuf_data(m), wire, outLen);
++    mbuf_setlen(m, outLen);
++    mbuf_pkthdr_setlen(m, outLen);
++    struct ieee80211_node *node = ieee80211_ref_node(sc->sc_ic.ic_bss);
++    if (!node) {
++        mbuf_freem(m);
++        return false;
++    }
++    const bool prevSending = awdlCoexSending;
++    awdlCoexSending = true;
++    itlHybridTxSending = true;
++    itlHybridTxProtected = true;
++    itlHybridTxSwEncrypt = true;
++    itlHybrid.requestTxUS = awdlUptimeUS();
++    itlHybrid.requestTxValid = true;
++    itlHybrid.lastRxValid = false;
++    const int err = that->iwx_tx(sc, m, node, EDCA_AC_BE, awdlCoexQueue);
++    itlHybridTxSwEncrypt = false;
++    itlHybridTxProtected = false;
++    itlHybridTxSending = false;
++    awdlCoexSending = prevSending;
++    if (err) {
++        itlHybrid.requestTxValid = false;
++        ieee80211_release_node(&sc->sc_ic, node);
++        return false;
++    }
++    return true;
++}
++
++static void itlHybridNoteRxFrame(struct iwx_softc *sc, const uint8_t *cf, size_t len,
++                                 uint32_t channel, int32_t rssiNorm)
++{
++    (void)sc;
++    if (!itlHybridRxFrameMatch(cf, len))
++        return;
++    if (itlHybrid.burstsDone >= 4 || itlHybrid.burstFrames >= 3)
++        return;
++    if (channel != kAwdlSchedCh6Channel || rssiNorm <= -1000)
++        return;
++    const uint64_t rxUS = awdlUptimeUS();
++    if (itlHybrid.burstFrames == 0) {
++        if (!itlHybrid.requestTxValid || rxUS < itlHybrid.requestTxUS ||
++            rxUS - itlHybrid.requestTxUS > kItlHybridMaxRequestToFirstUS)
++            return;
++    } else {
++        if (!itlHybrid.lastRxValid || rxUS < itlHybrid.lastRxUS ||
++            rxUS - itlHybrid.lastRxUS > kItlHybridMaxBurstGapUS)
++            return;
++    }
++    if (len < 24 + 8 + 8 + 20)
++        return;
++    const uint8_t *iv = cf + 24;
++    if (!(iv[3] & 0x20))
++        return;
++    const uint64_t pn = (uint64_t)iv[0] | ((uint64_t)iv[1] << 8) |
++        ((uint64_t)iv[4] << 16) | ((uint64_t)iv[5] << 24) |
++        ((uint64_t)iv[6] << 32) | ((uint64_t)iv[7] << 40);
++    if (itlHybrid.lastPnValid && pn <= itlHybrid.lastPn)
++        return;
++    uint8_t body[512];
++    size_t blen = 0;
++    const bool ok = itlHybridCcmpDecrypt(cf, len, itlHybrid.key,
++                                               body, sizeof(body), &blen);
++    if (!ok) {
++        itlHybridWipe(body, sizeof(body));
++        return;
++    }
++    static const size_t kResponseLen[3] = { 188, 169, 121 };
++    const uint32_t slot = itlHybrid.burstFrames;
++    if (!(blen >= 20 && body[0] == 9 && body[1] == 33 && blen == kResponseLen[slot])) {
++        itlHybridWipe(body, sizeof(body));
++        return;
++    }
++    const uint8_t dialog = body[2];
++    const uint8_t followup = body[3];
++    if (slot == 0) {
++        if (followup != 0) {
++            itlHybridWipe(body, sizeof(body));
++            return;
++        }
++        if (itlHybrid.dialogValid && dialog != uint8_t(itlHybrid.lastDialog + 1)) {
++            itlHybridWipe(body, sizeof(body));
++            return;
++        }
++        itlHybrid.burstFirstDialog = dialog;
++    } else {
++        if (dialog != uint8_t(itlHybrid.burstFirstDialog + slot) ||
++            followup != uint8_t(itlHybrid.burstFirstDialog + slot - 1)) {
++            itlHybridWipe(body, sizeof(body));
++            return;
++        }
++    }
++    itlHybrid.dialogValid = true;
++    itlHybrid.lastDialog = dialog;
++    itlHybrid.lastRxUS = rxUS;
++    itlHybrid.lastRxValid = true;
++    itlHybrid.lastPn = pn;
++    itlHybrid.lastPnValid = true;
++    int32_t rssi = rssiNorm + IWX_MIN_DBM;
++    if (rssi > -1)
++        rssi = -1;
++    itlHybrid.burstRssi[itlHybrid.burstsDone][slot] = rssi;
++    itlHybrid.burstChannel[itlHybrid.burstsDone][slot] = channel;
++    ++itlHybrid.burstFrames;
++    ++itlHybrid.frameCount;
++    if (itlHybrid.burstFrames == 3) {
++        int32_t v0 = itlHybrid.burstRssi[itlHybrid.burstsDone][0];
++        int32_t v1 = itlHybrid.burstRssi[itlHybrid.burstsDone][1];
++        int32_t v2 = itlHybrid.burstRssi[itlHybrid.burstsDone][2];
++        if (v0 > v1) { int32_t t = v0; v0 = v1; v1 = t; }
++        if (v1 > v2) { int32_t t = v1; v1 = v2; v2 = t; }
++        if (v0 > v1) { int32_t t = v0; v0 = v1; v1 = t; }
++        const uint32_t b = itlHybrid.burstsDone;
++        itlHybrid.sampleRssi[b] = v1;
++        itlHybrid.sampleChannel[b] = itlHybrid.burstChannel[b][0];
++        ++itlHybrid.burstsDone;
++        itlHybrid.sampleCount = itlHybrid.burstsDone;
++        itlHybrid.burstFrames = 0;
++        itlHybrid.lastRxValid = false;
++        itlHybrid.requestTxValid = false;
++        if (itlHybrid.burstsDone >= 4) {
++            int32_t agg = itlHybrid.sampleRssi[0];
++            for (uint32_t i = 1; i < 4; ++i) {
++                if (itlHybrid.sampleRssi[i] < agg)
++                    agg = itlHybrid.sampleRssi[i];
++            }
++            itlHybrid.aggregateRssi = agg;
++            itlHybrid.state = kItlHybridRangingSuccess;
++            itlHybrid.reason = kItlHybridReasonNone;
++        }
++        itlHybridPublish();
++    }
++    itlHybridWipe(body, sizeof(body));
++}
++
++static void itlHybridRangingStep(ItlIwx *that, struct iwx_softc *sc)
++{
++    if (!that || !sc)
++        return;
++    itlHybridApplyCommand(that, sc);
++    if (!itlHybrid.active || itlHybrid.state != kItlHybridRangingPending || awdlStopping) {
++        if (itlHybrid.keyInstalled) {
++            itlHybridReleaseKey(that, sc);
++            itlHybrid.active = false;
++        }
++        return;
++    }
++    const bool ready = sc->sc_ic.ic_state == IEEE80211_S_RUN && awdlCoexAdded &&
++        awdlCoexGeneration == sc->sc_generation && !awdlCoexTxHalted &&
++        awdlCoexTxStaAdded && awdlCoexAddrKnown && awdlCoexAddrApplied &&
++        awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq));
++    if (!ready || awdlCoexChannel != kAwdlSchedCh6Channel)
++        return;
++    const uint64_t now = awdlUptimeUS();
++    if (!itlHybrid.holdUntilUS) {
++        itlHybrid.holdUntilUS = now + 300000ULL;
++        return;
++    }
++    if (now < itlHybrid.holdUntilUS)
++        return;
++    if (itlHybrid.nextTryUS && now < itlHybrid.nextTryUS)
++        return;
++    if (!itlHybrid.keyInstalled) {
++        if (!itlHybridInstallKey(that, sc, itlHybrid.key)) {
++            itlHybrid.nextTryUS = now + 20000ULL;
++            return;
++        }
++        itlHybrid.keyInstalled = true;
++    }
++    if (itlHybrid.roundsSent >= 4 || itlHybrid.burstsDone != itlHybrid.roundsSent)
++        return;
++    static const uint8_t kRangingVendorIeCompact[] = {
++        0xdd, 0x17, 0x00, 0x17, 0xf2, 0x0b, 0x01,
++        0x01, 0x08, 0x1b, 0x00, 0x00, 0x06, 0x06, 0x10, 0x00, 0x00,
++        0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
++    static const uint8_t kRangingCe[] = {
++        0xce, 0x09, 0x00, 0xb2, 0x06, 0x00, 0x00, 0x1c, 0x34, 0x00, 0x00
++    };
++    uint8_t body[3 + sizeof(kRangingCe) + sizeof(kRangingVendorIeCompact)];
++    memset(body, 0, sizeof(body));
++    body[0] = 9;
++    body[1] = 32;
++    body[2] = 0x01;
++    size_t bodyLen = 3 + sizeof(kRangingVendorIeCompact);
++    if (itlHybrid.roundsSent == 0) {
++        memcpy(body + 3, kRangingCe, sizeof(kRangingCe));
++        memcpy(body + 3 + sizeof(kRangingCe), kRangingVendorIeCompact,
++               sizeof(kRangingVendorIeCompact));
++        bodyLen = 3 + sizeof(kRangingCe) + sizeof(kRangingVendorIeCompact);
++    } else {
++        memcpy(body + 3, kRangingVendorIeCompact, sizeof(kRangingVendorIeCompact));
++    }
++    if (itlHybridSendProtected(that, sc, body, bodyLen)) {
++        ++itlHybrid.roundsSent;
++        itlHybrid.nextTryUS = now + 30000ULL;
++        itlHybridPublish();
++    } else {
++        itlHybrid.nextTryUS = now + 20000ULL;
++    }
++}
++
++static void itlHybridShutdown(ItlIwx *that, struct iwx_softc *sc)
++{
++    if (itlHybrid.keyInstalled || itlHybrid.active)
++        itlHybridReleaseKey(that, sc);
++    itlHybridWipe(itlHybrid.key, sizeof(itlHybrid.key));
++    itlHybridWipe(&itlHybridCmd, sizeof(itlHybridCmd));
++    itlHybrid.active = false;
++}
++
++
+ void ItlIwx::
+ awdlCoexTxTask(void *arg)
+ {
+     struct iwx_softc *sc = (struct iwx_softc *)arg;
+     ItlIwx *that = container_of(sc, ItlIwx, com);
+-    if (awdlStopping)
+-        return;
+     if (!that->getMainWorkLoop() || !that->getMainCommandGate()) {
+         // Too early in startup: try again later.
+         timeout_add_msec(&awdlCoexTxTimer, kAwdlCoexTxPeriodMS);
+@@ -10166,13 +10910,16 @@ awdlCoexTxTask(void *arg)
+             }, arg);
+         return;
+     }
+-    if (awdlStopping)
++    if (awdlStopping) {
++        itlHybridShutdown(that, sc);
+         return;
++    }
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && awdlCoexStateReady(ic) &&
+         ic->ic_opmode == IEEE80211_M_STA && (!awdlUnassoc || !awdlRx) &&
+         !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+     awdlCoexTimelineTick();
++    itlHybridRangingStep(that, sc);
+     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
+     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
+     // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
+@@ -13182,6 +13929,9 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
+                     break;
+                 }
+             }
++            if (itlHybridRxFrameMatch(cf, mbuf_len(m)))
++                itlHybridNoteRxFrame(sc, cf, mbuf_len(m), uint32_t(chanidx),
++                                     rxi ? int32_t(rxi->rxi_rssi) : -1000);
+             if (awdlFrameDump) {
+                 uint8_t dumpCopy[ItlAWDL::kFrameDumpBytes];
+                 const size_t dumpLength = mbuf_len(m) < sizeof(dumpCopy) ? mbuf_len(m) : sizeof(dumpCopy);
+@@ -14360,14 +15110,16 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
+      * the TID supplied in QoS frame headers and this TID is implicitly
+      * verified as part of the CCMP nonce.
+      */
++    const bool hybridRxFrame = itlHybridRxFrameMatch(mtod(m, const uint8_t *), mbuf_len(m));
+     if ((mtod(m, const struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
++        !hybridRxFrame &&
+         awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx, rxDescMask)) {
+         ++awdlCoexPromiscEarlyProtected;
+         mbuf_freem(m);
+         return;
+     }
+     const uint32_t diagNotCcm = ic->ic_stats.is_ccmp_hw_notccm, diagMic = ic->ic_stats.is_ccmp_hw_micfail;
+-    if (iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
++    if (!hybridRxFrame && iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
+         if (itlRxDiag) {
+             const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
+                 ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
+@@ -17174,6 +17926,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+         }
+     } else if (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue) {
+         // The second context's frames: only valid AWDL action frames, in the gate, while it exists.
++        // Hybrid ranging frames bypass the generic action-frame parser.
+         ItlAWDL::ActionFrame decoded;
+         if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
+             !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+@@ -17182,17 +17935,20 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+             (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
+                                                       !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
+                                                       !ItlAWDL::isDelbaFrame(mtod(m, const uint8_t *), mbuf_len(m))) :
+-             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid)) {
++             (!itlHybridTxSending &&
++              ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid))) {
+             mbuf_freem(m);
+             return EACCES;
+         }
+     } else if (awdlCh6TxQueue >= 0 && monitorQueue == awdlCh6TxQueue) {
+         // channel 6's frames: only a valid AWDL action frame, in the gate, while its station exists.
++        // Hybrid ranging frames bypass the generic action-frame parser.
+         ItlAWDL::ActionFrame decoded;
+         if (!awdlCh6TxSending || !awdlCh6TxStaAdded || awdlCh6TxGen != sc->sc_generation || !getMainWorkLoop()->inGate() ||
+             sc->sc_ic.ic_opmode != IEEE80211_M_STA || !awdlCoexStateReady(&sc->sc_ic) || mbuf_next(m) ||
+             mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > 2304 ||
+-            ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid) {
++            (!itlHybridTxSending &&
++             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid)) {
+             mbuf_freem(m);
+             return EACCES;
+         }
+@@ -17369,6 +18125,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+ #endif
+     
+     if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
++        if (itlHybridTxSending && itlHybridTxProtected) {
++            // Hybrid ranging frames are software-CCMP encrypted and bypass
++            // the normal station-key lookup.
++            if (itlHybridTxSwEncrypt)
++                flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
++        } else {
+         k = ieee80211_get_txkey(ic, wh, ni);
+         if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
+             if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
+@@ -17380,6 +18142,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
+             k->k_tsc++;
+             /* Hardware increments PN internally and adds IV. */
+         }
++        }
+     } else
+         flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
+     //    totlen = m->m_pkthdr.len;
+@@ -21275,6 +22038,18 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
+     }
+ }
+ 
++static bool
++itlHybridForceChannel6()
++{
++    static int cached = -1;
++    if (cached < 0) {
++        int dummy = 0;
++        cached = PE_parse_boot_argn("-itlawdlfakeranging", &dummy, sizeof(dummy)) &&
++            itlAWDLBuildVerified() ? 1 : 0;
++    }
++    return cached == 1;
++}
++
+ static int
+ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+ {
+@@ -21296,6 +22071,48 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+         *width = IWX_PHY_VHT_CHANNEL_MODE20;
+         return 6;
+     }
++    if (itlHybridForceChannel6() && usable(6)) {
++        *width = IWX_PHY_VHT_CHANNEL_MODE20;
++        return 6;
++    }
++    // 2.4 GHz-dominant plan (#85): when macOS's AWDL plan puts a majority of its AWDL slots on one 2.4 GHz
++    // channel, the session's peer lives there — e.g. an Apple Watch, which announces only on ch6. The
++    // listener's home channel must be that channel. Otherwise the 5 GHz secondary-master follow below (and
++    // the 149 fallback) keep the listener off 2.4 GHz, a 2.4 GHz-only peer is never heard, and the session
++    // times out. macOS fills the plan (AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE) with the peer's channel, so a
++    // 2.4-heavy plan is the signal; the over-the-air peer sequence cannot be used here, because a listener
++    // that is not yet on the peer's band never hears it. Mirrors the -itlawdlsameband early return above:
++    // 20 MHz, set directly (tryChannel/awdlCoexWidthFor are 5 GHz width logic and reject 2.4 GHz).
++    {
++        uint8_t plan[16];
++        const uint32_t before = itlAWDLPlanVersion;
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        if (before && !(before & 1) && before == itlAWDLPlanVersion) {
++            unsigned awdlSlots = 0, bestCount = 0, bestCh = 0;
++            for (unsigned n = 0; n < 16; ++n) {
++                if ((n & 7) >= 6)
++                    continue;                       // slots 6, 7, 14, 15 are the phone's Wi-Fi, not AWDL
++                ++awdlSlots;
++                const unsigned c = plan[n];
++                if (c < 1 || c > 14)
++                    continue;                       // not 2.4 GHz
++                unsigned count = 0;
++                for (unsigned m = 0; m < 16; ++m)
++                    count += (m & 7) < 6 && plan[m] == c;
++                if (count > bestCount) {
++                    bestCount = count;
++                    bestCh = c;
++                }
++            }
++            // One 2.4 GHz channel must hold a strict majority of the AWDL slots, and be usable.
++            if (bestCh && awdlSlots && bestCount * 2 > awdlSlots && usable(bestCh)) {
++                *width = IWX_PHY_VHT_CHANNEL_MODE20;
++                return int(bestCh);
++            }
++        }
++    }
+     uint8_t overlap = 0;
+     auto tryChannel = [&](unsigned c, bool allow20, uint8_t *w) -> bool {
+         return awdlCoexWidthFor(sc, c, allow20, w, &overlap);

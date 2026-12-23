@@ -1,25 +1,19 @@
 diff --git a/ForbiddenItlwm/AutoUnlockRanging.hpp b/ForbiddenItlwm/AutoUnlockRanging.hpp
 new file mode 100644
-index 0000000..818d68c
+index 0000000..c937757
 --- /dev/null
 +++ b/ForbiddenItlwm/AutoUnlockRanging.hpp
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,33 @@
 +//
 +//  AutoUnlockRanging.hpp
-+//  Opt-in experimental Auto Unlock ranging (issue #85).
++//  Opt-in experimental Auto Unlock hybrid ranging (issue #85).
 +//
-+//  WARNING: This path synthesizes ranging results (distance 0) instead of a
-+//  real distance measurement. It is intended only as an explicit
-+//  experiment enabled by the -itlawdlfakeranging boot argument on verified
-+//  builds and must not be treated as secure proximity verification.
-+//
-+//  When enabled, the driver advertises the Auto Unlock capability bits,
-+//  acknowledges RANGING_ENABLE/START/AUTHENTICATE with the native state
-+//  machine, posts a synthetic AWDL availability-window start before START, and
-+//  emits the authentication-done and measurement notifications so the unlock
-+//  flow can complete. Peer addresses are published only as their last two
-+//  bytes; the authenticate key is never copied out or logged, only its length.
-+//  All state lives in AirportItlwmV2.cpp.
++//  Enabled explicitly by the -itlawdlfakeranging boot argument on verified
++//  builds. Performs the protected category-9 Watch exchange, authenticates
++//  responses with CCMP-128 and gates completion on the Watch's hardware RX
++//  RSSI (default -68 dBm, configurable via itlrange_min_rssi=<dBm>;
++//  itlrange_min_rssi=-120 is an explicit unsafe gate-disable choice). Timing
++//  remains synthetic; this is not equivalent to native secure ToF ranging.
 +//
 +
 +#ifndef AutoUnlockRanging_hpp
