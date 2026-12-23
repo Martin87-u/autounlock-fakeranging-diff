@@ -630,8 +630,9 @@ replacement for native secure Time-of-Flight ranging.
   distance-0 fallback.
 - On one Intel test machine the hardened path completed the protected exchange
   end-to-end and unlocked with `errorCode: 0` and `withinRange: true`. The
-  staged metadata/firmware-TX/retry additions below are locally built and
-  still require target validation.
+  staged metadata/firmware-TX/retry/timing-check additions were subsequently
+  hardware-tested end-to-end (12 authenticated frames, 4 samples, minimum
+  burst RSSI `-34 dBm`) and unlocked.
 
 ## Protected exchange
 
@@ -687,14 +688,21 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - Request-to-first-response bound: 150 ms.
 - Intra-burst frame-gap bound: 100 ms.
 - A partial burst with no next frame within the intra-burst bound fails closed.
-- For Second/Third responses, the Watch-reported elapsed time from request
-  arrival to response build (in the protected TLV7 timing block) is compared
-  with the host-measured request-to-response elapsed time.
-- Missing, malformed, zero, or inconsistent Watch timing fields fail the
-  exchange closed.
+- Response timing metadata was observed to differ by response kind:
+  - FirstFTM (188-byte body): no TLV7 timing block.
+  - SecondFTM (169-byte body): one vendor IE `dd 93 00 17 f2 0b 01` containing
+    TLV2/TLV3; it has no TLV7 request-arrival-to-build elapsed field.
+  - ThirdFTM (121-byte body): vendor IE `dd 54 00 17 f2 0b 01 07 4d` carries
+    the 23-byte timing block at body50..72, with the u16 microsecond elapsed
+    value at body56..57.
+- For ThirdFTM, the Watch-reported elapsed time is compared with the
+  host-measured request-to-response elapsed time. Missing, malformed, zero or
+  inconsistent ThirdFTM timing fields fail the exchange closed; applied to
+  SecondFTM would reject a valid response because its layout has no TLV7.
 - The allowed mismatch is controlled by a compile-time constant
   (`kItlHybridWatchTimingToleranceUS`, currently 100 ms) and can be tuned if
-  target AWDL scheduling requires a wider margin.
+  target AWDL scheduling requires a wider margin. In the successful hardware
+  test, Watch ThirdFTM elapsed was ~24.3 ms vs ~25.8 ms host elapsed.
 - These checks are defense-in-depth against delayed/queued relays and timing
   anomalies only. The Watch-reported elapsed value is not used to populate
   RTT/distance, and the checks do not stop a local or low-latency relay.
@@ -759,7 +767,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Result metadata | Full native RSSI/SNR/BER/PHY/timing fields | Authenticated RSSI/channel, hardware-derived SNR when available, zeros for unavailable fields |
 | Completion decision | Physical range/time measurement and result validation | Authenticated exchange plus RSSI gate |
 | Exchange pacing | Native ranging state machine with retries | Observed ~30 ms cadence, 60 ms per-round timeout, up to two retries; partial bursts fail closed |
-| Watch-reported timing fields | Part of measurement data | Parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
+| Watch-reported timing fields | Part of measurement data | ThirdFTM TLV7 elapsed parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
 | Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot fingerprint history fails closed; no persistent cross-boot store; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
 
 The main gap is the measurement chain: on this Intel hardware there is no
@@ -906,10 +914,12 @@ that was previously deployed and hardware-validated completed the Watch unlock
 described above (kext SHA-256
 `aaf786ebb485be8335c05d020a8d1cdd20a506c46a95dbb3f2e53aa3204ffa88`). The
 staged fidelity additions described in this document (SNR metadata, firmware TX
-CCMP, bounded round retries and Watch timing check) compile cleanly in the
-same per-file patch series as kext SHA-256
-`0f97769483ecd963642c3a0a3c94947ccd9e9012069b5f307a18e33a5903df6b`; target
-hardware validation of those latest additions is still pending.
+CCMP, bounded round retries and ThirdFTM Watch timing check) were
+hardware-validated end-to-end on the same Intel test machine (4 rounds, 12
+authenticated frames, 4 samples, minimum burst RSSI `-34 dBm`, unlock
+succeeded). The clean patch-series build after removing temporary diagnostic
+body capture is kext SHA-256
+`0057b746eda54b6e63e1df1c69994cc6f2349f11842b12dbfcb4ea4de778dfcf`.
 
 ## Non-claims
 
