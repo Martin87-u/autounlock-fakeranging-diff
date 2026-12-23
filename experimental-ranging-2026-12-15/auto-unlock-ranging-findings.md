@@ -668,13 +668,21 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - Four complete authenticated bursts are required; missing/extra/malformed
   frames fail closed.
 
-### Host timing bounds
+### Host timing bounds and Watch timing consistency
 
 - Request-to-first-response bound: 150 ms.
 - Intra-burst frame-gap bound: 100 ms.
-- These bounds are calibrated generously against normal exchange behavior and
-  are defense-in-depth against slow or queued relays only. They do not stop a
-  local or low-latency relay.
+- For Second/Third responses, the Watch-reported elapsed time from request
+  arrival to response build (in the protected TLV7 timing block) is compared
+  with the host-measured request-to-response elapsed time.
+- Missing, malformed, zero, or inconsistent Watch timing fields fail the
+  exchange closed.
+- The allowed mismatch is controlled by a compile-time constant
+  (`kItlHybridWatchTimingToleranceUS`, currently 100 ms) and can be tuned if
+  target AWDL scheduling requires a wider margin.
+- These checks are defense-in-depth against delayed/queued relays and timing
+  anomalies only. The Watch-reported elapsed value is not used to populate
+  RTT/distance, and the checks do not stop a local or low-latency relay.
 
 ### Key handling
 
@@ -708,8 +716,8 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Distance measurement | Trusted fine RX timing / ToF measurement | No trusted fine RX timing for protected category-9 responses; timing remains synthetic |
 | RTT/distance fields | Real measured values | `RTT=0`, `distance=0` |
 | Completion decision | Physical range/time measurement and result validation | Authenticated exchange plus RSSI gate |
-| Watch-reported timing fields | Part of measurement data | Untrusted/ignored; timing metadata is coarse, noisy or relative |
-| Replay/freshness | Apple-controlled protocol/result checks | Session key, CCMP PN, dialog/follow-up, state and host timing bounds; no host-issued challenge exists |
+| Watch-reported timing fields | Part of measurement data | Parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
+| Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot key-reuse history fails closed; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
 
 The main gap is the measurement chain: on this Intel hardware there is no
 trusted fine RX timestamp for protected category-9 Watch responses.
@@ -752,8 +760,14 @@ trusted fine RX timestamp for protected category-9 Watch responses.
 
 ### 3. Replay and freshness
 
+- Freshness is primarily handled at the session layer: per-attempt session key
+  provisioning makes an old protected exchange fail CCMP MIC under the new
+  key. This is the same high-level model Apple relies on; the protected
+  ranging frames themselves do not carry a host-issued challenge nonce.
 - Within a boot, repeated key material fails closed via the key-fingerprint
-  history, including non-adjacent reuse.
+  history, including non-adjacent reuse. Consecutive successful unlock attempts
+  with this check active are consistent with fresh per-attempt keys in the
+  tested flow.
 - The key-reuse history is in RAM and resets on reboot. If the Watch reuses a
   stored key across reboots and no fresh challenge exists, an old complete
   protected exchange could be replayed. Persistent fingerprint storage could
@@ -762,7 +776,8 @@ trusted fine RX timestamp for protected category-9 Watch responses.
 - The Watch response authentication blob is keyed from Watch-local timing with
   fixed counters and no host-issued nonce. Host-visible absolute Watch timing
   is only exposed in unauthenticated timing fields, which can be spoofed or
-  replayed. It therefore authenticates frame origin/integrity, not freshness.
+  replayed. It therefore authenticates frame origin/integrity, not freshness
+  if the session key repeats.
 - Within a session, CCMP PN monotonicity, dialog/follow-up checks, exact frame
   structure, state gating and timing bounds reject duplicate, reordered,
   spliced or stale frames.
