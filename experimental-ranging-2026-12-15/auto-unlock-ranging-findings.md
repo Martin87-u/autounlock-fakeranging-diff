@@ -623,15 +623,15 @@ replacement for native secure Time-of-Flight ranging.
 - Protected request TX uses the firmware CCMP key slot with a CSPRNG-seeded
   transmit sequence; response authentication/decryption remains software
   CCMP because the listener has no peer RX protection session.
-- Key-fingerprint history is enforced per boot and persisted best-effort
-  across boots in a root-only fingerprint file.
+- Key-fingerprint history is enforced per boot in memory; persistent
+  cross-boot storage is not included.
 - On failure it stays fail-closed: no valid event-85 result is posted when the
   authenticated exchange or the gate fails, and there is no automatic
   distance-0 fallback.
 - On one Intel test machine the hardened path completed the protected exchange
   end-to-end and unlocked with `errorCode: 0` and `withinRange: true`. The
-  staged metadata/firmware-TX/persistent-store/retry additions below are
-  locally built and still require target validation.
+  staged metadata/firmware-TX/retry additions below are locally built and
+  still require target validation.
 
 ## Protected exchange
 
@@ -706,19 +706,11 @@ A channel-6 capture of a successful hardened exchange confirmed:
 - Volatile wiping of key material, key-install commands, command handoff
   structures and CCMP/AES temporary buffers.
 - SHA-256 fingerprints of the 32-byte AUTH key material are checked against a
-  256-entry history; reusing any seen key (including non-adjacent reuse) fails
-  closed.
-- The history is loaded at init (and retried on first authentication if the
-  filesystem was not ready) from a root-only file
-  (`/private/var/db/com.retropineaple.ForbiddenItlwm.autounlock.keyfp`, mode
-  `0600`, magic/version `ITLAKFP1`). Only domain-separated SHA-256
-  fingerprints are stored; raw keys and peer identifiers are never persisted.
-- New fingerprint entries are written before the count header; loaded entries
-  enforce cross-boot reuse checks when the store is available. Full history
-  fails closed. If the file is missing, unreadable, corrupt, removed or rolled
-  back by local root, enforcement falls back to the current-boot in-memory
-  history; this is best-effort, not a boundary against local root or storage
-  rollback without secure attestation.
+  256-entry in-memory history; reusing any key seen in the current boot
+  (including non-adjacent reuse) fails closed. Full history fails closed.
+- The fingerprint history resets on reboot by design. Persistent cross-boot
+  storage is not included in this patch set; an attempted file-backed store
+  was removed before adoption to avoid adding a boot-time VFS dependency.
 - Raw previous keys are not retained; fingerprints are never logged or
   published.
 - TX CCMP PN/sequence starts from a cryptographic random 47-bit value with
@@ -768,7 +760,7 @@ A channel-6 capture of a successful hardened exchange confirmed:
 | Completion decision | Physical range/time measurement and result validation | Authenticated exchange plus RSSI gate |
 | Exchange pacing | Native ranging state machine with retries | Observed ~30 ms cadence, 60 ms per-round timeout, up to two retries; partial bursts fail closed |
 | Watch-reported timing fields | Part of measurement data | Parsed only for an authenticated consistency/anti-delay check; not used for RTT/distance |
-| Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot plus best-effort cross-boot fingerprint history fails closed; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
+| Replay/freshness | Session-layer fresh-key protection plus Apple protocol/result checks | Session-layer fresh key is the primary defense; in-boot fingerprint history fails closed; no persistent cross-boot store; CCMP PN, dialog/follow-up, state and timing checks cover the protected exchange |
 
 The main gap is the measurement chain: on this Intel hardware there is no
 trusted fine RX timestamp for protected category-9 Watch responses.
@@ -815,21 +807,16 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   provisioning makes an old protected exchange fail CCMP MIC under the new
   key. This is the same high-level model Apple relies on; the protected
   ranging frames themselves do not carry a host-issued challenge nonce.
-- Within a boot, repeated key material fails closed via the key-fingerprint
-  history, including non-adjacent reuse. Consecutive successful unlock attempts
-  with this check active are consistent with fresh per-attempt keys in the
-  tested flow.
-- The key-fingerprint history is also loaded from and saved to a root-only
-  persistent file. A key reused across reboots is rejected when the stored
-  history is available. This remains best-effort: local root can delete or
-  roll back the file, and unreadable/corrupt storage falls back to the
-  current-boot history. It is not attestation and cannot prevent a local root
-  attacker from resetting freshness state.
-- If the 256-entry history is full, authentication fails closed until the
-  persistent store is reset by the local administrator.
-- If the Watch reuses a stored key across reboots and no fresh challenge exists
-  while the fingerprint history is unavailable/reset, an old complete
-  protected exchange could be replayed.
+- Within a boot, repeated key material fails closed via the in-memory
+  key-fingerprint history, including non-adjacent reuse. Consecutive
+  successful unlock attempts with this check active are consistent with fresh
+  per-attempt keys in the tested flow.
+- The key-fingerprint history is in RAM and resets on reboot. If the Watch
+  reuses a stored key across reboots and no fresh challenge exists, an old
+  complete protected exchange could be replayed. Persistent fingerprint
+  storage is not included in this patch set; local storage/attestation would
+  be needed for a stronger cross-boot check, and is not available as a
+  driver-only trust boundary.
 - The Watch response authentication blob is keyed from Watch-local timing with
   fixed counters and no host-issued nonce. Host-visible absolute Watch timing
   is only exposed in unauthenticated timing fields, which can be spoofed or
@@ -870,18 +857,18 @@ trusted fine RX timestamp for protected category-9 Watch responses.
   timing fields zero rather than fabricating them.
 - Tighten exchange pacing, bounded retries, partial-burst failure and timing
   checks (implemented; round timeout/tolerance constants remain tunable).
-- Persist privacy-preserving key-reuse fingerprints as a best-effort
-  cross-boot replay mitigation with explicit storage/tamper caveats
-  (implemented).
 - Use firmware/hardware CCMP for protected request TX and retain driver-side
   CCMP verification/decrypt for listener RX (implemented with the caveats
   above); this improves key-handling surface and fidelity but provides no fine
   timing.
 - Remaining protocol-compatible work is mainly calibration/robustness: verify
-  the firmware TX path and persistent store on target hardware, calibrate SNR
-  validity and timing constants across AWDL scheduling states, and investigate
-  whether a firmware station/RXPROT arrangement can enable hardware RX CCMP
-  for peer responses.
+  the firmware TX path on target hardware, calibrate SNR validity and timing
+  constants across AWDL scheduling states, and investigate whether a firmware
+  station/RXPROT arrangement can enable hardware RX CCMP for peer responses.
+- Cross-boot fingerprint persistence could reduce the reboot-replay residual,
+  but is not included here because a boot-time/kext storage dependency was not
+  acceptable; any future attempt needs a safer non-boot-blocking design and
+  explicit tamper/rollback caveats.
 - Keep the feature opt-in and clearly labeled insecure.
 
 ## What requires hardware, firmware or protocol changes
@@ -919,9 +906,9 @@ that was previously deployed and hardware-validated completed the Watch unlock
 described above (kext SHA-256
 `aaf786ebb485be8335c05d020a8d1cdd20a506c46a95dbb3f2e53aa3204ffa88`). The
 staged fidelity additions described in this document (SNR metadata, firmware TX
-CCMP, bounded round retries, Watch timing check and persistent fingerprint
-store) compile cleanly in the same per-file patch series as kext SHA-256
-`2d66a91f01c9c0cfd1402c34c98f7a1ee870ad67aea695dba7d4edcc08bb65e4`; target
+CCMP, bounded round retries and Watch timing check) compile cleanly in the
+same per-file patch series as kext SHA-256
+`0f97769483ecd963642c3a0a3c94947ccd9e9012069b5f307a18e33a5903df6b`; target
 hardware validation of those latest additions is still pending.
 
 ## Non-claims
